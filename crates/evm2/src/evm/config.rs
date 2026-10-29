@@ -55,6 +55,9 @@ pub trait EvmTypesHost: Sized + 'static {
     /// Host type used by this EVM.
     type Host<'a>: Host<Self> + ?Sized;
 
+    /// Statically selected message lifecycle hooks; use `()` for the no-op policy.
+    type MessageHooks: crate::MessageHooks<Self>;
+
     /// The match loops of the base configs, built once in the crate that defines the types.
     ///
     /// Not public API: only `evm2` sets it, for `BaseEvmTypes`, so that the crates that use those
@@ -301,6 +304,7 @@ impl EvmTypesHost for BaseEvmTypes {
     type TxResultExt = ();
     type BlockEnvExt = ();
     type Host<'a> = Evm<'a, Self>;
+    type MessageHooks = ();
 
     #[cfg(dispatch_match)]
     const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
