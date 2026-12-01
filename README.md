@@ -1,3 +1,9 @@
+> **This is MegaETH's fork of [alloy-rs/evm2](https://github.com/alloy-rs/evm2).**
+> It carries a short series of patches on an upstream `main` commit for the evm2-based Satin engine in
+> [megaeth-labs/mega-evm](https://github.com/megaeth-labs/mega-evm), whose `next/evm2-fork.md` lists each patch, why
+> it exists and when it can go.
+> Issues here track syncs with upstream. Changes meant for upstream go to alloy-rs/evm2, not to this repository.
+
 # evm2
 
 Fast, customizable EVM implementation in Rust.
