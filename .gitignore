@@ -1,0 +1,9 @@
+target/
+.vscode
+.idea
+/tmp
+/test-fixtures
+__pycache__/
+
+# samply profiler output
+profile.json.gz
