@@ -66,8 +66,8 @@ pub trait TxHandlerHooks<T: EvmTypes>: Sized {
     /// Or it may settle the transaction without a frame by returning its result, such as an
     /// included out-of-gas ([`runtime_oog_result`](crate::ethereum::runtime_oog_result)), which
     /// [`Self::settle_transaction`] then settles as a first frame's. An EIP-7702 transaction runs
-    /// it after its authorizations are applied, and one settled here keeps none of them, as on a
-    /// runtime out-of-gas.
+    /// it after its authorizations are applied, and one settled here keeps none of them, nor
+    /// their pre-Amsterdam refund, as on a runtime out-of-gas.
     ///
     /// The default charges nothing and runs the first frame.
     ///
