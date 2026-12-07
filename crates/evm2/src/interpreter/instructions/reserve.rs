@@ -124,7 +124,8 @@ fn draw_reserve<T: EvmTypesHost>(
 mod tests {
     use super::*;
     use crate::{
-        BaseEvmConfigSelector, Evm, ExecutionError, Inspector, MessageHooks, SpecId,
+        BaseEvmConfigSelector, Evm, EvmFeatures, ExecutionConfig, ExecutionError, Inspector,
+        MessageHooks, SpecId, Version,
         bytecode::Bytecode,
         env::BlockEnv,
         evm::{AccountInfo, InMemoryDB},
@@ -147,6 +148,20 @@ mod tests {
         child_limits: Vec<u64>,
         /// The first frame's `(halt_remaining, remaining)` at `before_commit`.
         halt: Option<(Option<u64>, u64)>,
+        admission: Admission,
+    }
+
+    /// How the family answers a code deposit ([`MessageHooks::admit_code_deposit`]).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Admission {
+        /// Admits it.
+        #[default]
+        Admit,
+        /// Refuses it with `Revert` and, without the reservoir-only rule, returns to the reserve
+        /// what the deposit drew from it, as the hook's contract asks.
+        Refuse,
+        /// Refuses it with `Revert` and keeps the draw.
+        RefuseKeepingTheDraw,
     }
 
     struct ReserveTypes;
@@ -204,6 +219,30 @@ mod tests {
             }
             Ok(())
         }
+
+        fn admit_code_deposit(
+            evm: &mut Evm<'_, ReserveTypes>,
+            _: &Message<ReserveTypes>,
+            _: &Bytes,
+            _: &GasTracker,
+            _: &mut Gas,
+        ) -> Result<Option<(InstrStop, Bytes)>, ExecutionError> {
+            let refills = evm.feature(EvmFeatures::EIP8037_RESERVOIR_REFILLS);
+            let ledger = evm.ext_mut();
+            match ledger.admission {
+                Admission::Admit => return Ok(None),
+                // The deposit's state charge is the last deduction before admission.
+                Admission::Refuse if !refills => {
+                    if let Some(&(ReserveDraw::StateSpill(GasId::CodeDepositState), drawn)) =
+                        ledger.draws.last()
+                    {
+                        ledger.reserve += drawn;
+                    }
+                }
+                Admission::Refuse | Admission::RefuseKeepingTheDraw => {}
+            }
+            Ok(Some((InstrStop::Revert, Bytes::new())))
+        }
     }
 
     /// Steps every opcode, so an inspected run takes the inspect table, which zeroes `remaining`
@@ -223,11 +262,22 @@ mod tests {
         reservoir: u64,
         kind: MessageKind,
         other: Option<Bytecode>,
+        refills: bool,
+        admission: Admission,
     }
 
     impl Run {
         fn new(spec: SpecId, code: Vec<u8>, gas_limit: u64) -> Self {
-            Self { spec, code, gas_limit, reservoir: 0, kind: MessageKind::Call, other: None }
+            Self {
+                spec,
+                code,
+                gas_limit,
+                reservoir: 0,
+                kind: MessageKind::Call,
+                other: None,
+                refills: false,
+                admission: Admission::Admit,
+            }
         }
 
         /// Runs the first frame with `reserve`, plain or inspected.
@@ -242,13 +292,16 @@ mod tests {
             if let Some(code) = &self.other {
                 db.insert_account_info(&OTHER, AccountInfo::default().with_code(code.clone()));
             }
-            let mut evm = Evm::<ReserveTypes>::new_with_ext(
+            let mut version = Version::new(self.spec);
+            version.features.set(EvmFeatures::EIP8037_RESERVOIR_REFILLS, self.refills);
+            let mut evm = Evm::<ReserveTypes>::new_with_execution_config_and_ext(
+                ExecutionConfig::for_spec_and_version(self.spec, version),
                 self.spec,
                 BlockEnv::<ReserveTypes>::default(),
                 TxRegistry::new(),
                 db,
                 Precompiles::base(self.spec),
-                Ledger { reserve, ..Ledger::default() },
+                Ledger { reserve, admission: self.admission, ..Ledger::default() },
             );
             if inspect {
                 evm.set_inspector(Stepping);
@@ -558,6 +611,52 @@ mod tests {
         let (plain, _) = run.run(0, false);
         let (reserved, _) = run.run(1_000, false);
         assert_eq!(reserved.gas.remaining(), plain.gas.remaining() + 1_000);
+    }
+
+    /// A code deposit the family refuses with `Revert` conserves what it drew from the reserve.
+    /// Without the reservoir-only rule the EVM restores the gas from before the deposit, which
+    /// does not hold the draw, so the family returns the draw to its reserve; a family that does
+    /// not loses it. Under the rule the deposit's state charge, the drawn part included, goes into
+    /// the reservoir with the revert, and the family returns nothing.
+    #[test]
+    fn a_refused_code_deposit_conserves_its_reserve_draw() {
+        const RESERVE: u64 = 1_000;
+        // One byte of code: its state charge spills past the empty reservoir by more than the
+        // reserve.
+        let mut run =
+            Run::new(SpecId::AMSTERDAM, vec![op::PUSH1, 1, op::PUSH0, op::RETURN], 10_000_000);
+        run.kind = MessageKind::Create;
+        // The refused creation's gas and the reserve, in all.
+        let total = |run: &Run, reserve| {
+            let (result, ledger) = run.run(reserve, false);
+            assert_eq!(result.stop, InstrStop::Revert);
+            let total = result.gas.remaining() + result.gas.reservoir() + ledger.reserve;
+            (total, result, ledger)
+        };
+        for refills in [false, true] {
+            run.refills = refills;
+            run.admission = Admission::Refuse;
+            let (without_reserve, ..) = total(&run, 0);
+            let (with_reserve, result, ledger) = total(&run, RESERVE);
+            assert_eq!(
+                ledger.draws,
+                [(ReserveDraw::StateSpill(GasId::CodeDepositState), RESERVE)],
+                "refills={refills}"
+            );
+            assert_eq!(with_reserve, without_reserve + RESERVE, "refills={refills}");
+            if refills {
+                assert_eq!(ledger.reserve, 0);
+                assert!(result.gas.reservoir() > RESERVE, "{result:?}");
+            } else {
+                assert_eq!(ledger.reserve, RESERVE);
+                assert_eq!(result.gas.reservoir(), 0);
+
+                run.admission = Admission::RefuseKeepingTheDraw;
+                let (kept, _, ledger) = total(&run, RESERVE);
+                assert_eq!(ledger.reserve, 0);
+                assert_eq!(kept, with_reserve - RESERVE, "the draw is lost");
+            }
+        }
     }
 
     /// A stock family's no-debit halt (a skipped cold load) settles to equal gas on the plain and
