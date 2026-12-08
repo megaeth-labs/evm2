@@ -25,6 +25,8 @@ labels: []
 - [ ] A new branch at the target commit. On it, regenerate the repository commits first: the
       organization's code owners, dropping upstream's CI and automation (including any workflow
       upstream added since the last sync), and the README notice.
+- [ ] The regenerated repository commit keeps the fork's workflow (`.github/workflows/fork.yml`) and
+      its scripts (`.github/fork/`).
 - [ ] The patch series re-applied on top, conflicts resolved.
 - [ ] The fork's own tests and the JIT build pass.
 - [ ] The engine on the new pin gives the same gate results as on the old pin, line for line, and
@@ -32,6 +34,9 @@ labels: []
 
 ## Landing
 
+- [ ] The sync pull request's fork CI is green: the fork jobs, and the engine jobs run by hand with
+      `engine-ref` set to the engine branch that moves the pin, whose lockfile names the new versions
+      of the fork's crates.
 - [ ] The branch merges `main` with `-s ours` (its tree stays the new series), then a reviewed pull
       request merges it into `main` with a merge commit, so `main` keeps every earlier pin.
 - [ ] The engine pins a commit reachable from `main`, and `next/evm2-fork.md` describes the new series.

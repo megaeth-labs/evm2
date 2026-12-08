@@ -1,0 +1,195 @@
+name: fork
+
+# CI of MegaETH's evm2 fork. Upstream's workflows are not carried: they need upstream's runners and
+# vendored actions. This one checks a pull request twice, on GitHub-hosted runners:
+#
+# fork-lint        fmt, clippy (every crate, feature and target, warnings denied) and the docs,
+#                  with LLVM for the JIT crates (.github/fork/checks.sh lint).
+# fork-test        nextest on every crate with every feature, the JIT included
+#                  (.github/fork/checks.sh test).
+# engine-check     the Satin engine's own check job, next/diff/scripts/ci-local.sh of
+#                  megaeth-labs/mega-evm, built against this checkout instead of the engine's pin
+#                  (.github/fork/engine.sh ci-local).
+# engine-mega-eest the engine's Mega EEST gate, next/scripts/mega-eest-gate.sh, the same way
+#                  (.github/fork/engine.sh mega-eest).
+# fork-ci          passes when every job above passed: the one check to require.
+#
+# The engine jobs check out the engine branch of the day (ENGINE_REF below, or the engine-ref input
+# of a manual run) next to this repository, as next/Cargo.toml expects (../../evm2). The engine
+# builds with --locked: when next/Cargo.lock does not match this fork's crates, as after a sync
+# that moves their versions, the engine jobs fail at once and say so. Run the workflow by hand with
+# engine-ref set to the engine branch that relocks the fork.
+#
+# The fork jobs use the engine's toolchain (next/rust-toolchain.toml), which builds the fork today.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      engine-ref:
+        description: The megaeth-labs/mega-evm branch, tag or commit the engine jobs check out
+        type: string
+        default: cz/feat/satin-evm2
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer run of the same branch, pull request or manual engine ref cancels the one it supersedes.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.engine-ref || 'default' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FORK_TOOLCHAIN: nightly-2026-04-23
+  ENGINE_REPO: megaeth-labs/mega-evm
+  ENGINE_REF: ${{ inputs.engine-ref || 'cz/feat/satin-evm2' }}
+
+jobs:
+  fork-lint:
+    name: fork / fmt, clippy, docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM 23
+        run: bash .github/fork/install-llvm.sh 23
+
+      - name: Install the toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.FORK_TOOLCHAIN }}
+          components: rustfmt, clippy
+          # Clippy and the docs deny warnings themselves. Do not put -D warnings on every rustc.
+          rustflags: ""
+          cache: true
+          cache-shared-key: fork-lint
+
+      - name: fmt, clippy, docs
+        run: bash .github/fork/checks.sh lint
+
+  fork-test:
+    name: fork / nextest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM 23
+        run: bash .github/fork/install-llvm.sh 23
+
+      - name: Install the toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.FORK_TOOLCHAIN }}
+          rustflags: ""
+          cache: true
+          cache-shared-key: fork-test
+
+      - name: Install nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest@0.9.140
+          checksum: true
+          fallback: none
+
+      - name: nextest
+        run: bash .github/fork/checks.sh test
+
+  engine-check:
+    name: engine / ci-local
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: evm2
+          persist-credentials: false
+
+      - name: Check out the engine
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+          path: mega-evm
+          persist-credentials: false
+
+      - name: Install the engine's toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          # Reads mega-evm/next/rust-toolchain.toml (channel and components).
+          rust-src-dir: mega-evm/next
+          target: riscv64imac-unknown-none-elf
+          rustflags: ""
+          cache: true
+          cache-shared-key: fork-engine-check
+
+      - name: Install zstd
+        working-directory: mega-evm
+        run: bash next/scripts/install-zstd.sh
+
+      - name: The engine's ci-local.sh on this fork
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/mega-evm/next/target
+        run: bash evm2/.github/fork/engine.sh ci-local
+
+  engine-mega-eest:
+    name: engine / Mega EEST
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: evm2
+          persist-credentials: false
+
+      - name: Check out the engine
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_REF }}
+          path: mega-evm
+          persist-credentials: false
+
+      - name: Install the engine's toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          rust-src-dir: mega-evm/next
+          rustflags: ""
+          cache: true
+          cache-shared-key: fork-engine-mega-eest
+
+      - name: The engine's Mega EEST gate on this fork
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/mega-evm/next/target
+        run: bash evm2/.github/fork/engine.sh mega-eest
+
+  fork-ci:
+    name: fork CI
+    if: always()
+    needs: [fork-lint, fork-test, engine-check, engine-mega-eest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a job of this workflow ended $result: $RESULTS"
+              exit 1
+            fi
+          done
+          echo "every job passed: $RESULTS"
