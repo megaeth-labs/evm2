@@ -14,10 +14,10 @@
 #   where cc -fuse-ld=lld finds ld.lld: lld-$v installs it there, and only a versioned
 #   ld.lld-$v in /usr/bin. Leaves the image's default compilers alone.
 #
-# The repository's signing key is fetched over https and trusted only if it is exactly one primary
-# key with the fingerprint apt.llvm.org publishes (KEY_FINGERPRINT); the packages come over https.
-# The key fetch and apt retry transient network errors. Needs curl and gpg, which the runner image
-# has.
+# The repository's signing key is fetched over https into a throwaway GnuPG home, and only the key
+# with the fingerprint apt.llvm.org publishes (KEY_FINGERPRINT) is exported from there into apt's
+# keyring, so nothing else the download holds reaches apt. The packages come over https. The key
+# fetch and apt retry transient network errors. Needs curl and gpg, which the runner image has.
 set -euo pipefail
 
 # The apt.llvm.org signing key, "6084 F3CF 814B 57C1 CF12 EFD5 15CF 4D18 AF4F 7421" on
@@ -34,22 +34,35 @@ apt_get() {
   sudo apt-get -o Acquire::Retries=3 "$@"
 }
 
-# The key: fetched to a temporary file, checked, then installed.
-curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$work/key.asc" "$KEY_URL"
+gpg_tmp() {
+  GNUPGHOME="$work/gnupg" gpg --batch "$@"
+}
+
+# The key: imported into a throwaway GnuPG home, from which only the pinned key is exported.
+curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$work/download.asc" "$KEY_URL"
 install -d -m 0700 "$work/gnupg"
-if ! listing=$(GNUPGHOME="$work/gnupg" gpg --batch --show-keys --with-colons "$work/key.asc"); then
-  echo "install-llvm.sh: $KEY_URL is not an OpenPGP key" >&2
+# Whatever else the download holds stays in the throwaway home; a block gpg refuses does not matter
+# as long as the pinned key is there.
+gpg_tmp --import "$work/download.asc" || true
+if ! gpg_tmp --list-keys --with-colons "$KEY_FINGERPRINT" > /dev/null 2>&1; then
+  echo "install-llvm.sh: $KEY_URL does not hold the key $KEY_FINGERPRINT" >&2
+  exit 1
+fi
+gpg_tmp --export "$KEY_FINGERPRINT" > "$work/apt.llvm.org.gpg"
+# The exported keyring must be exactly the pinned key (its subkeys and signatures come with it).
+if ! listing=$(gpg_tmp --show-keys --with-colons "$work/apt.llvm.org.gpg"); then
+  echo "install-llvm.sh: the exported key cannot be listed" >&2
   exit 1
 fi
 primaries=$(awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }' <<< "$listing")
 if [ "$primaries" != "$KEY_FINGERPRINT" ]; then
-  echo "install-llvm.sh: $KEY_URL holds the primary keys [$(echo "$primaries" | paste -sd ' ' -)], not exactly $KEY_FINGERPRINT" >&2
+  echo "install-llvm.sh: the exported keyring holds the primary keys [$(echo "$primaries" | paste -sd ' ' -)], not exactly $KEY_FINGERPRINT" >&2
   exit 1
 fi
-echo "apt.llvm.org key $primaries matches the pinned fingerprint"
+echo "apt.llvm.org key $primaries exported from $KEY_URL"
 sudo install -d -m 0755 /etc/apt/keyrings
-sudo install -m 0644 "$work/key.asc" /etc/apt/keyrings/apt.llvm.org.asc
-echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$v main" |
+sudo install -m 0644 "$work/apt.llvm.org.gpg" /etc/apt/keyrings/apt.llvm.org.gpg
+echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$v main" |
   sudo tee "/etc/apt/sources.list.d/llvm-$v.list" > /dev/null
 
 apt_get update -qq

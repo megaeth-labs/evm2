@@ -41,8 +41,9 @@ permissions:
 
 concurrency:
   # A newer run of the same branch or pull request against the same engine ref cancels the one it
-  # supersedes ('default' stands for the fallback in ENGINE_REF below).
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.engine-ref || vars.ENGINE_REF || 'default' }}
+  # supersedes. The engine ref is ENGINE_REF's expression below (workflow-level concurrency cannot
+  # read env), so a blank input and its fallback written out share a group.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.engine-ref || vars.ENGINE_REF || 'cz/feat/satin-evm2' }}
   cancel-in-progress: true
 
 env:
