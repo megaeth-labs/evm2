@@ -14,11 +14,12 @@ name: fork
 #                  (.github/fork/engine.sh mega-eest).
 # fork-ci          passes when every job above passed: the one check to require.
 #
-# The engine jobs check out the engine branch of the day (ENGINE_REF below, or the engine-ref input
-# of a manual run) next to this repository, as next/Cargo.toml expects (../../evm2). The engine
-# builds with --locked: when next/Cargo.lock does not match this fork's crates, as after a sync
-# that moves their versions, the engine jobs fail at once and say so. Run the workflow by hand with
-# engine-ref set to the engine branch that relocks the fork.
+# The engine jobs check out the engine branch of the day next to this repository, as
+# next/Cargo.toml expects (../../evm2): the engine-ref input of a manual run, else the repository
+# variable ENGINE_REF (which switches every run without a pull request), else the fallback in
+# ENGINE_REF below. The engine builds with --locked: when next/Cargo.lock does not match this
+# fork's crates, as after a sync that moves their versions, the engine jobs fail at once and say
+# so. Run the workflow by hand with engine-ref set to the engine branch that relocks the fork.
 #
 # The fork jobs use the engine's toolchain (next/rust-toolchain.toml), which builds the fork today.
 
@@ -29,23 +30,27 @@ on:
   workflow_dispatch:
     inputs:
       engine-ref:
-        description: The megaeth-labs/mega-evm branch, tag or commit the engine jobs check out
+        description: >-
+          The megaeth-labs/mega-evm branch, tag or commit the engine jobs check out. Empty: the
+          repository variable ENGINE_REF, else the workflow's fallback engine branch.
         type: string
-        default: cz/feat/satin-evm2
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  # A newer run of the same branch, pull request or manual engine ref cancels the one it supersedes.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.engine-ref || 'default' }}
+  # A newer run of the same branch or pull request against the same engine ref cancels the one it
+  # supersedes ('default' stands for the fallback in ENGINE_REF below).
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.engine-ref || vars.ENGINE_REF || 'default' }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   FORK_TOOLCHAIN: nightly-2026-04-23
   ENGINE_REPO: megaeth-labs/mega-evm
-  ENGINE_REF: ${{ inputs.engine-ref || 'cz/feat/satin-evm2' }}
+  # The engine branch: the manual run's input, else the repository variable, else this fallback.
+  ENGINE_REF: ${{ inputs.engine-ref || vars.ENGINE_REF || 'cz/feat/satin-evm2' }}
 
 jobs:
   fork-lint:
