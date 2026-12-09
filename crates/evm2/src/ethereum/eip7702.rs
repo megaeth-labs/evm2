@@ -138,10 +138,11 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
         initial_gas_and_reservoir(req.host.version(), tx.gas_limit, intrinsic, initial_state_gas);
     let mut tx_gas =
         GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
-    // The delegations span `runtime_checkpoint` so a runtime out-of-gas can drop them; the
-    // recipient is read only afterwards (at first-frame creation), so it too stays out of the
-    // EIP-7928 block access list on an authorization out-of-gas. Pre-Amsterdam nothing rolls
-    // the checkpoint back.
+    // The delegations span `runtime_checkpoint` so a runtime out-of-gas or an early settlement
+    // (`TxHandlerHooks::before_initial_frame`) can drop them; the recipient is read only
+    // afterwards (at first-frame creation), so it too stays out of the EIP-7928 block access list
+    // on an authorization out-of-gas. Pre-Amsterdam only an early settlement rolls the checkpoint
+    // back.
     let runtime_checkpoint = req.host.state.checkpoint();
 
     // The authorization gas phase. Under EIP-2780 (ethereum/EIPs#11844) the runtime charges are
