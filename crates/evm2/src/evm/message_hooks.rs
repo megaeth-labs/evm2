@@ -109,16 +109,14 @@ pub trait MessageHooks<T: EvmTypesHost>: 'static {
     /// abort the transaction.
     ///
     /// The part of the deposit's state charge past the reservoir first draws the type family's gas
-    /// reserve ([`EvmTypesHost::draw_gas_reserve`], for
-    /// [`ReserveDraw::StateSpill`]`(`[`GasId::CodeDepositState`]`)`). `gas_before` does not hold
-    /// that draw, so a family with a reserve that refuses with `Revert` without the reservoir-only
-    /// rule returns the draw to its reserve itself: the EVM does not. Under the rule the charges
-    /// stay, and the revert's settlement gives the state charge, the drawn part included, into the
+    /// reserve (`EvmTypesHost::draw_gas_reserve`, for
+    /// `ReserveDraw::StateSpill(GasId::CodeDepositState)`). `gas_before` does not hold that draw,
+    /// so a family with a reserve that refuses with `Revert` without the reservoir-only rule
+    /// returns the draw to its reserve itself: the EVM does not. Under the rule the charges stay,
+    /// and the revert's settlement gives the state charge, the drawn part included, into the
     /// reservoir, so the family returns nothing.
     ///
     /// [`EvmFeatures::EIP8037_RESERVOIR_REFILLS`]: crate::EvmFeatures::EIP8037_RESERVOIR_REFILLS
-    /// [`ReserveDraw::StateSpill`]: crate::interpreter::instructions::ReserveDraw::StateSpill
-    /// [`GasId::CodeDepositState`]: crate::version::GasId::CodeDepositState
     ///
     /// # Panics
     ///
