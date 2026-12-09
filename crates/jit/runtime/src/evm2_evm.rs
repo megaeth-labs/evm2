@@ -8,6 +8,16 @@ use evm2::{
 use evm2_jit_context::can_run_compiled;
 
 /// External interpreter runner backed by [`JitBackend`].
+///
+/// [`InterpreterRunner::supports`] refuses an execution config whose gas rules, gas schedule or
+/// opcode table the compiled code does not follow, but it sees only the config. A type family
+/// that overrides an interpreter-only hook of `EvmTypesHost` (`state_gas_price`, `gas_reserve`,
+/// `draw_gas_reserve` or `before_account_load`), or reads the failed-charge record
+/// ([`GasTracker::failed_charge`], [`GasTracker::halt_remaining`]), must not install this runner:
+/// compiled code ignores them.
+///
+/// [`GasTracker::failed_charge`]: evm2::interpreter::GasTracker::failed_charge
+/// [`GasTracker::halt_remaining`]: evm2::interpreter::GasTracker::halt_remaining
 #[derive(Clone, Debug)]
 pub struct JitInterpreterRunner {
     backend: JitBackend,
@@ -57,6 +67,7 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
 /// Checks on every call that the backend supports the host's gas rules, gas schedule, and opcode
 /// table, and counts a rejected host as a fallback each time without logging it.
 /// [`InterpreterRunner::supports`] does that check once per runner or config change instead.
+/// Neither sees the type family's interpreter-only hooks: see [`JitInterpreterRunner`].
 #[inline]
 pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,

@@ -449,6 +449,9 @@ pub struct HostConfig {
 
 impl HostConfig {
     /// Selects the interpreter layout and builtins for `T`.
+    ///
+    /// Compiled code ignores the interpreter-only hooks of `T`: see
+    /// [`JitInterpreterRunner`](crate::evm2_evm::JitInterpreterRunner).
     pub fn for_types<T: EvmTypesHost>() -> Self {
         let type_id = TypeId::of::<T>();
         Self {
@@ -465,7 +468,9 @@ impl HostConfig {
     /// Compiled code runs only frames whose execution config has this opcode table: it charges
     /// the table's static gas, and runs the host's own instruction for overridden `SSTORE`,
     /// `SLOAD` and other builtin-backed opcodes. Contracts that use opcodes the host adds or
-    /// overrides in any other way stay on the interpreter.
+    /// overrides in any other way stay on the interpreter. Compiled code ignores the
+    /// interpreter-only hooks of `T`: see
+    /// [`JitInterpreterRunner`](crate::evm2_evm::JitInterpreterRunner).
     pub fn for_config<T: EvmTypesHost>(config: &ExecutionConfig<T>) -> Self {
         let mut host = Self::for_types::<T>();
         host.opcodes = Some(HostOpcodes {

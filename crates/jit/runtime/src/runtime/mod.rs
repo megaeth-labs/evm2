@@ -271,18 +271,14 @@ impl JitBackend {
     /// ([`LEGACY_SHARES`]).
     ///
     /// It does not check the interpreter-only hooks a type family can override on
-    /// [`EvmTypesHost`]: [`state_gas_price`], the gas reserve ([`gas_reserve`] and
-    /// [`draw_gas_reserve`]) and [`before_account_load`], nor whether the family reads the
-    /// failed-charge record ([`GasTracker::failed_charge`]), which generated code does not keep.
-    /// A type family that overrides or reads any of them must not install a runner.
+    /// `EvmTypesHost`: `state_gas_price`, the gas reserve (`gas_reserve` and `draw_gas_reserve`)
+    /// and `before_account_load`, nor whether the family reads the failed-charge record
+    /// ([`GasTracker::failed_charge`], [`GasTracker::halt_remaining`]), which generated code does
+    /// not keep. A type family that overrides or reads any of them must not install a runner.
     ///
     /// [`EvmFeatures::EIP8037_RESERVOIR_REFILLS`]: evm2::EvmFeatures::EIP8037_RESERVOIR_REFILLS
-    /// [`EvmTypesHost`]: evm2::EvmTypesHost
-    /// [`state_gas_price`]: evm2::EvmTypesHost::state_gas_price
-    /// [`gas_reserve`]: evm2::EvmTypesHost::gas_reserve
-    /// [`draw_gas_reserve`]: evm2::EvmTypesHost::draw_gas_reserve
-    /// [`before_account_load`]: evm2::EvmTypesHost::before_account_load
     /// [`GasTracker::failed_charge`]: evm2::interpreter::GasTracker::failed_charge
+    /// [`GasTracker::halt_remaining`]: evm2::interpreter::GasTracker::halt_remaining
     pub(crate) fn host_mismatch<T: evm2::EvmTypesHost>(
         &self,
         config: &evm2::ExecutionConfig<T>,
@@ -302,7 +298,7 @@ impl JitBackend {
             .gas_params
             .as_ref()
             .unwrap_or(&evm2::Version::base(config.base_spec_id()).gas_params);
-        if config.version().gas_params != *gas_params {
+        if version.gas_params != *gas_params {
             return Some("gas schedule differs from the one the backend compiles with");
         }
         if !self.opcodes_match(config) {
