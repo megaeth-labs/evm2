@@ -13,7 +13,7 @@ use backend::{
 };
 use crossbeam_channel as chan;
 use crossbeam_queue::ArrayQueue;
-use evm2::SpecId;
+use evm2::{SpecId, version::GasId};
 use stats::RuntimeStats;
 use std::{
     hint::cold_path,
@@ -74,6 +74,15 @@ pub fn maybe_run_jit_helper() -> eyre::Result<ControlFlow<()>> {
 
 #[cfg(test)]
 mod tests;
+
+/// The gas parameters of the legacy shares of state gas, which the interpreter alone charges
+/// before the reservoir; zero in Ethereum.
+const LEGACY_SHARES: [GasId; 4] = [
+    GasId::SstoreSetStateLegacyShare,
+    GasId::CallNewAccountStateLegacyShare,
+    GasId::SelfdestructNewAccountStateLegacyShare,
+    GasId::CreateStateLegacyShare,
+];
 
 /// State shared between [`JitBackend`] (via [`BackendInner`]) and the backend
 /// thread.
@@ -236,7 +245,8 @@ impl JitBackend {
         self.inner.host.type_id == std::any::TypeId::of::<T>()
     }
 
-    /// Checks that generated code matches the interpreter type, gas schedule, and opcode table.
+    /// Checks that generated code matches the interpreter type, gas rules, gas schedule, and
+    /// opcode table ([`Self::host_mismatch`]).
     ///
     /// An enabled backend counts a rejection as an interpreter fallback and logs the reason,
     /// because the caller then runs every frame on the interpreter. Compiled code is not keyed
@@ -259,6 +269,21 @@ impl JitBackend {
     }
 
     /// Returns why generated code does not match `config`, or `None` if it does.
+    ///
+    /// Generated code follows the stock EIP-8037 gas rules, so a version with a rule only the
+    /// interpreter applies does not match: the reservoir-only give-back
+    /// ([`EvmFeatures::EIP8037_RESERVOIR_REFILLS`]) or a non-zero legacy share of state gas
+    /// ([`LEGACY_SHARES`]).
+    ///
+    /// It does not check the interpreter-only hooks a type family can override on
+    /// `EvmTypesHost`: `state_gas_price`, the gas reserve (`gas_reserve` and `draw_gas_reserve`)
+    /// and `before_account_load`, nor whether the family reads the failed-charge record
+    /// ([`GasTracker::failed_charge`], [`GasTracker::halt_remaining`]), which generated code does
+    /// not keep. A type family that overrides or reads any of them must not install a runner.
+    ///
+    /// [`EvmFeatures::EIP8037_RESERVOIR_REFILLS`]: evm2::EvmFeatures::EIP8037_RESERVOIR_REFILLS
+    /// [`GasTracker::failed_charge`]: evm2::interpreter::GasTracker::failed_charge
+    /// [`GasTracker::halt_remaining`]: evm2::interpreter::GasTracker::halt_remaining
     pub(crate) fn host_mismatch<T: evm2::EvmTypesHost>(
         &self,
         config: &evm2::ExecutionConfig<T>,
@@ -266,12 +291,19 @@ impl JitBackend {
         if !self.supports_host_type::<T>() {
             return Some("host type differs from the one the backend was built for");
         }
+        let version = config.version();
+        if version.feature(evm2::EvmFeatures::EIP8037_RESERVOIR_REFILLS) {
+            return Some("reservoir-only state gas give-back is interpreter-only");
+        }
+        if LEGACY_SHARES.iter().any(|&id| version.gas_params.get(id) != 0) {
+            return Some("legacy share of state gas is interpreter-only");
+        }
         let gas_params = self
             .inner
             .gas_params
             .as_ref()
             .unwrap_or(&evm2::Version::base(config.base_spec_id()).gas_params);
-        if config.version().gas_params != *gas_params {
+        if version.gas_params != *gas_params {
             return Some("gas schedule differs from the one the backend compiles with");
         }
         if !self.opcodes_match(config) {
