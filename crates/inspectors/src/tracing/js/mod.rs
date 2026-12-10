@@ -314,7 +314,8 @@ impl JsInspector {
         db: &mut dyn DynDatabase,
     ) -> Result<serde_json::Value, JsInspectorError> {
         let result = self.result(res, tx, block, db)?;
-        let result = to_serde_value(result, &mut self.ctx)?;
+        let result = to_serde_value(result, &mut self.ctx)
+            .map_err(|err| with_message_suffix(err, "", &mut self.ctx))?;
         self.ensure_not_interrupted()?;
         Ok(result)
     }
@@ -445,6 +446,20 @@ impl JsInspector {
         self.next_call_id += 1;
         self.call_stack.push(call);
         self.active_call()
+    }
+
+    /// Only step logs and nested enter callbacks expose the message input. The result
+    /// context gets the top-level input directly from the transaction.
+    fn frame_input<T: EvmTypes>(
+        &self,
+        interp: &Interpreter<'_, '_, T>,
+        message: &Message<T>,
+    ) -> Bytes {
+        if self.step_fn.is_some() || (self.enter_fn.is_some() && !self.call_stack.is_empty()) {
+            message.input.to_bytes(interp.memory())
+        } else {
+            Bytes::new()
+        }
     }
 
     /// Sets the active precompiles read by `isPrecompiled`.
@@ -622,10 +637,14 @@ impl JsInspector {
     /// including the gas forwarded to the child, and the child has not returned any gas yet.
     /// `step_end` then skips the step. A `step` error is recorded like on any other step and does
     /// not affect the child.
+    ///
+    /// A call step costs the gas it forwards, a create step does not, so a create passes the gas it
+    /// forwards in `forwarded` to leave it out of the cost.
     fn end_call_step<T: EvmTypes>(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
+        forwarded: u64,
     ) {
         // The top-level message has no parent step.
         if self.step_fn.is_none()
@@ -638,6 +657,7 @@ impl JsInspector {
         if let Some(pending) = self.pending_steps.get_mut(index)
             && core::mem::take(&mut pending.active)
         {
+            pending.gas_before = pending.gas_before.saturating_sub(forwarded);
             self.invoke_step_hook(interp, false, None);
         }
     }
@@ -721,7 +741,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             return None;
         }
         self.register_precompiles(interp.host());
-        self.end_call_step(interp, message);
+        self.end_call_step(interp, message, 0);
 
         // determine contract and caller based on the call scheme
         let (caller, contract) = match message.kind {
@@ -737,7 +757,7 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
                 caller,
                 contract,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -792,14 +812,14 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             return None;
         }
         self.register_precompiles(interp.host());
-        self.end_call_step(interp, message);
+        self.end_call_step(interp, message, message.gas_limit);
         self.push_call(
             message.depth,
             Contract {
                 caller: message.caller,
                 contract: message.destination,
                 value: message.value,
-                input: message.input.to_bytes(interp.memory()),
+                input: self.frame_input(interp, message),
             },
             message.kind.into(),
             message.gas_limit,
@@ -2132,5 +2152,34 @@ mod tests {
         let expected = err.try_native(&mut ctx).unwrap().with_message("boom suffix");
         let actual = with_message_suffix(err, " suffix", &mut ctx);
         assert_eq!(actual.as_native().unwrap(), &expected);
+    }
+
+    #[test]
+    fn deep_result_json_is_bounded() {
+        let deep = "var o = {}; for (var i = 0; i < 100000; i++) { o = {a: o}; }";
+        for body in [
+            "return o;",
+            "var s = JSON.stringify; JSON.stringify = function(v) { return s(v); }; return o;",
+            "JSON.stringify = function() { throw 1; }; return o;",
+            "JSON.isRawJSON = function() { return true; }; return o;",
+        ] {
+            let code =
+                format!("{{ fault: function() {{}}, result: function() {{ {deep} {body} }} }}");
+            let err = try_run_trace(&code, None, true).unwrap_err().to_string();
+            assert!(
+                err.starts_with("RangeError: result exceeds maximum depth of 127 "),
+                "{body}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_conversion_error_is_printable() {
+        // Boa formats an error by recursing into its `message`.
+        let code = "{ fault: function() {}, result: function() { return { \
+                    get x() { const err = new Error(); err.message = err; throw err; } \
+                    }; } }";
+        let err = try_run_trace(code, None, true).unwrap_err();
+        assert_eq!(err.to_string(), "Error (native)");
     }
 }

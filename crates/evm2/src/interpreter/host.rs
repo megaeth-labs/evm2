@@ -66,9 +66,10 @@ impl<E> MessageResultExt<E> {
     }
 
     /// Calculates the final refund amount for a top-level transaction.
+    /// A zero refund quotient disables refunds.
     #[inline]
     pub const fn final_refund(&self, gas_limit: u64, max_refund_quotient: u64) -> u64 {
-        if self.gas.refunded() <= 0 {
+        if self.gas.refunded() <= 0 || max_refund_quotient == 0 {
             return 0;
         }
         // EIP-8037: the unused state-gas reservoir is reimbursed to the caller, so it
@@ -222,6 +223,21 @@ pub trait Host<T: EvmTypesHost> {
         target: &Address,
         skip_cold_load: bool,
     ) -> Result<SelfDestructResult, HostError>;
+
+    /// Marks whether an inspector hook that the interpreter called holds the host, and returns the
+    /// previous mark.
+    ///
+    /// Not public API: only the interpreter calls it, when a hook takes the host from a frame and
+    /// after the hook returns or unwinds.
+    #[doc(hidden)]
+    #[inline]
+    fn replace_inspector_hook_running(
+        &mut self,
+        _running: bool,
+        _: super::private::HookToken,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +255,8 @@ mod tests {
         assert_eq!(result.final_refund(100, 2), 40);
         assert_eq!(result.final_refund(100, 5), 16);
         assert_eq!(result.final_refund(100, 1), 60);
+        assert_eq!(result.final_refund(100, 0), 0);
+        assert_eq!(result.gas_remaining_after_final_refund(100, 0), 20);
+        assert_eq!(result.gas_used_after_final_refund(100, 0), 80);
     }
 }
