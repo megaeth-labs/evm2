@@ -8,6 +8,16 @@ use evm2::{
 use evm2_jit_context::can_run_compiled;
 
 /// External interpreter runner backed by [`JitBackend`].
+///
+/// [`InterpreterRunner::supports`] refuses an execution config whose gas rules, gas schedule or
+/// opcode table the compiled code does not follow, but it sees only the config. A type family
+/// that overrides an interpreter-only hook of `EvmTypesHost` (`state_gas_price`, `gas_reserve`,
+/// `draw_gas_reserve` or `before_account_load`), or reads the failed-charge record
+/// ([`GasTracker::failed_charge`], [`GasTracker::halt_remaining`]), must not install this runner:
+/// compiled code ignores them.
+///
+/// [`GasTracker::failed_charge`]: evm2::interpreter::GasTracker::failed_charge
+/// [`GasTracker::halt_remaining`]: evm2::interpreter::GasTracker::halt_remaining
 #[derive(Clone, Debug)]
 pub struct JitInterpreterRunner {
     backend: JitBackend,
@@ -35,8 +45,8 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
         host: &mut T::Host<'host>,
     ) -> Option<InstrStop> {
         // The field layout the compiled code reads depends on the host type, so this check keeps
-        // direct calls memory safe. Direct callers must check `supports` for the gas schedule and
-        // opcode table.
+        // direct calls memory safe. Direct callers must check `supports` for the gas rules, gas
+        // schedule, and opcode table.
         if !self.backend.supports_host_type::<T>() {
             return None;
         }
@@ -54,9 +64,10 @@ impl<T: EvmTypesHost> InterpreterRunner<T> for JitInterpreterRunner {
 /// Returns `None` when no compiled program is available, leaving the caller to
 /// run the same frame through the evm2 interpreter.
 ///
-/// Checks on every call that the backend supports the host's gas schedule and opcode table, and
-/// counts a rejected host as a fallback each time without logging it.
+/// Checks on every call that the backend supports the host's gas rules, gas schedule, and opcode
+/// table, and counts a rejected host as a fallback each time without logging it.
 /// [`InterpreterRunner::supports`] does that check once per runner or config change instead.
+/// Neither sees the type family's interpreter-only hooks: see [`JitInterpreterRunner`].
 #[inline]
 pub fn run_interpreter<'frame, 'host, T: EvmTypesHost>(
     backend: &JitBackend,
@@ -107,29 +118,27 @@ fn run_supported<'frame, 'host, T: EvmTypesHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeConfig;
     use alloy_primitives::Bytes;
     use evm2::{
-        BaseEvmTypes, Evm, Precompiles, SpecId,
+        BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, SpecId, Version,
         bytecode::Bytecode,
         env::BlockEnvExt,
         ethereum::ethereum_tx_registry,
         evm::EmptyDB,
         interpreter::{MessageExt, op},
+        version::{GasId, GasParams},
     };
 
-    #[cfg(feature = "llvm")]
-    use crate::runtime::RuntimeConfig;
     #[cfg(feature = "llvm")]
     use alloy_primitives::{Address, hex};
     #[cfg(feature = "llvm")]
     use evm2::{
-        EvmFeatures, ExecutionConfig, Version,
         constants::CALL_DEPTH_LIMIT,
         env::BlockEnv,
         evm::{AccountInfo, InMemoryDB, JournalEntry},
         interpreter::{Host, MessageKind, Word},
         utils::address_to_word,
-        version::GasId,
     };
 
     #[cfg(feature = "llvm")]
@@ -364,6 +373,122 @@ mod tests {
         let disabled = JitBackend::disabled();
         assert!(!supports(&disabled));
         assert_eq!(disabled.stats().interpreter_fallbacks, 0);
+    }
+
+    /// Amsterdam's version changed by `change`, on the base host and opcode table.
+    fn amsterdam(change: impl FnOnce(&mut Version)) -> ExecutionConfig<BaseEvmTypes> {
+        let mut version = Version::new(SpecId::AMSTERDAM);
+        change(&mut version);
+        ExecutionConfig::for_spec_and_version(SpecId::AMSTERDAM, version)
+    }
+
+    /// An enabled backend that compiles with `gas_params`, or the executing spec's base schedule.
+    fn enabled_backend(gas_params: Option<GasParams>) -> JitBackend {
+        JitBackend::new(RuntimeConfig { enabled: true, gas_params, ..RuntimeConfig::default() })
+            .unwrap()
+    }
+
+    /// Whether a runner on `backend` runs compiled code for `config`.
+    fn supports(backend: &JitBackend, config: &ExecutionConfig<BaseEvmTypes>) -> bool {
+        InterpreterRunner::<BaseEvmTypes>::supports(
+            &JitInterpreterRunner::new(backend.clone()),
+            config,
+        )
+    }
+
+    /// The legacy shares of state gas, zero in Ethereum.
+    const LEGACY_SHARES: [GasId; 4] = [
+        GasId::SstoreSetStateLegacyShare,
+        GasId::CallNewAccountStateLegacyShare,
+        GasId::SelfdestructNewAccountStateLegacyShare,
+        GasId::CreateStateLegacyShare,
+    ];
+
+    /// Stock Amsterdam, with EIP-8037, still runs compiled code.
+    #[test]
+    fn stock_amsterdam_is_supported() {
+        let stock = amsterdam(|_| {});
+        assert!(stock.version().feature(EvmFeatures::EIP8037));
+        let backend = enabled_backend(None);
+        assert!(supports(&backend, &stock));
+        assert!(supports(&JitBackend::disabled(), &stock));
+        assert_eq!(backend.stats().interpreter_fallbacks, 0);
+    }
+
+    /// Compiled code gives state gas back by EIP-8037's rule, so a version that gives it back into
+    /// the reservoir alone runs on the interpreter, although its gas schedule is the stock one.
+    #[test]
+    fn reservoir_refills_are_unsupported() {
+        let refills =
+            amsterdam(|version| version.features.insert(EvmFeatures::EIP8037_RESERVOIR_REFILLS));
+        assert_eq!(refills.version().gas_params, Version::base(SpecId::AMSTERDAM).gas_params);
+        assert!(refills.has_base_opcode_table());
+        let backend = enabled_backend(None);
+        assert!(!supports(&backend, &refills));
+        assert_eq!(backend.stats().interpreter_fallbacks, 1);
+        assert!(!supports(&JitBackend::disabled(), &refills));
+    }
+
+    /// Compiled code charges state gas reservoir first, so a version with a legacy share runs on
+    /// the interpreter, also on a backend that compiles with its gas schedule.
+    #[test]
+    fn legacy_shares_are_unsupported_with_a_matching_schedule() {
+        for id in LEGACY_SHARES {
+            let share = amsterdam(|version| version.gas_params.set(id, 20_000));
+            let backend = enabled_backend(Some(share.version().gas_params));
+            assert!(!supports(&backend, &share), "{id:?}");
+            assert_eq!(backend.stats().interpreter_fallbacks, 1, "{id:?}");
+        }
+    }
+
+    /// A host whose gas rules the backend refuses counts one fallback and runs every frame on the
+    /// interpreter. The code writes a slot, clears it and returns `GAS`, which compiled code,
+    /// giving the slot's state gas back by EIP-8037's rule, would read higher.
+    #[test]
+    #[cfg(feature = "llvm")]
+    fn refused_gas_rules_run_on_the_interpreter() {
+        let refills =
+            amsterdam(|version| version.features.insert(EvmFeatures::EIP8037_RESERVOIR_REFILLS));
+        let code = [
+            op::PUSH1,
+            1,
+            op::PUSH0,
+            op::SSTORE,
+            op::PUSH0,
+            op::PUSH0,
+            op::SSTORE,
+            op::GAS,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let run = |backend: Option<&JitBackend>| {
+            let mut host = Evm::<BaseEvmTypes>::new_with_execution_config(
+                refills.clone(),
+                SpecId::AMSTERDAM,
+                BlockEnv::<BaseEvmTypes>::default(),
+                ethereum_tx_registry(SpecId::AMSTERDAM),
+                InMemoryDB::default(),
+                Precompiles::base(SpecId::AMSTERDAM),
+            );
+            if let Some(backend) = backend {
+                host.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+            }
+            let mut message = MessageExt {
+                gas_limit: 1_000_000,
+                code: Bytecode::new_legacy(Bytes::copy_from_slice(&code)),
+                ..MessageExt::default()
+            };
+            Host::execute_message(&mut host, &mut message).unwrap()
+        };
+
+        let backend = blocking_backend();
+        let result = run(Some(&backend));
+        assert_eq!(result, run(None));
+        assert_eq!(backend.stats().interpreter_fallbacks, 1);
     }
 
     #[test]
