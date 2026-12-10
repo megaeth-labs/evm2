@@ -138,10 +138,11 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
         initial_gas_and_reservoir(req.host.version(), tx.gas_limit, intrinsic, initial_state_gas);
     let mut tx_gas =
         GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
-    // The delegations span `runtime_checkpoint` so a runtime out-of-gas can drop them; the
-    // recipient is read only afterwards (at first-frame creation), so it too stays out of the
-    // EIP-7928 block access list on an authorization out-of-gas. Pre-Amsterdam nothing rolls
-    // the checkpoint back.
+    // The delegations span `runtime_checkpoint` so a runtime out-of-gas or an early settlement
+    // (`TxHandlerHooks::before_initial_frame`) can drop them; the recipient is read only
+    // afterwards (at first-frame creation), so it too stays out of the EIP-7928 block access list
+    // on an authorization out-of-gas. Pre-Amsterdam only an early settlement rolls the checkpoint
+    // back.
     let runtime_checkpoint = req.host.state.checkpoint();
 
     // The authorization gas phase. Under EIP-2780 (ethereum/EIPs#11844) the runtime charges are
@@ -162,15 +163,13 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
 
     req.host.set_pre_execution_refund(i64::try_from(execution_refund).unwrap_or(i64::MAX));
 
-    // Applies the pre-Amsterdam authorization execution refund (zero under EIP-2780) and settles
-    // the transaction with the hook-provided intrinsic state gas (charged upfront, before
-    // `runtime_checkpoint`, so it persists on every exit). Every exit below funnels through here.
-    let settle = |host: &mut Evm<'_, T>, mut result: MessageResult<T>| {
+    // Applies `auth_refund`, the pre-Amsterdam authorization execution refund (zero under
+    // EIP-2780, and for delegations rolled back), and settles the transaction with the
+    // hook-provided intrinsic state gas (charged upfront, before `runtime_checkpoint`, so it
+    // persists on every exit). Every exit below funnels through here.
+    let settle = |host: &mut Evm<'_, T>, mut result: MessageResult<T>, auth_refund: u64| {
         result.gas.set_refunded(
-            result
-                .gas
-                .refunded()
-                .saturating_add(i64::try_from(execution_refund).unwrap_or(i64::MAX)),
+            result.gas.refunded().saturating_add(i64::try_from(auth_refund).unwrap_or(i64::MAX)),
         );
         H::settle_transaction(
             host,
@@ -197,11 +196,12 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
         )
     } else {
         // A transaction the hook settles without a frame keeps none of its delegations, as on a
-        // runtime out-of-gas.
+        // runtime out-of-gas, and so earns none of their refund.
         if let Some(result) = H::before_initial_frame(req.host, envelope, &mut tx_gas)? {
             let features = req.host.version().features;
             req.host.state.rollback(runtime_checkpoint, features);
-            return settle(req.host, result);
+            req.host.set_pre_execution_refund(0);
+            return settle(req.host, result, 0);
         }
         prepare_initial_frame(
             req.host,
@@ -229,7 +229,7 @@ fn execute_prepared_inner<T: EvmTypes, H: TxHandlerHooks<T>>(
     // accounting.
     let result =
         execute_initial_frame(req.host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
-    settle(req.host, result)
+    settle(req.host, result, execution_refund)
 }
 
 /// Returns the EIP-7702 intrinsic gas for `authorizations` authorization tuples.

@@ -1071,9 +1071,9 @@ fn apply_auth_list_accepts_custom_filtered_authorizations() {
 mod before_initial_frame {
     use super::*;
     use crate::{
-        TxResult,
+        NoopInspector, TxResult,
         ethereum::{eip1559, eip2930, eip4844, eip7702, legacy, runtime_oog_result},
-        evm::handler::{DefaultTxHandlerHooks, TxHandlerHooks},
+        evm::handler::{DefaultTxHandlerHooks, GasSettlement, TxHandlerHooks},
         interpreter::MessageResult,
         registry::{HandlerResult, handler},
     };
@@ -1090,6 +1090,7 @@ mod before_initial_frame {
 
     std::thread_local! {
         static SEEN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+        static SETTLED_REFUND: Cell<Option<i64>> = const { Cell::new(None) };
     }
 
     fn registry<H: TxHandlerHooks<BaseEvmTypes> + 'static>()
@@ -1126,7 +1127,15 @@ mod before_initial_frame {
     /// The recipient returns the gas its frame starts with (`GAS`) and stores 1 in slot 1, or
     /// reverts after reading it.
     fn evm<H: TxHandlerHooks<BaseEvmTypes> + 'static>(reverts: bool) -> TestEvm {
-        let mut database = InMemoryDB::default();
+        evm_at::<H>(SpecId::AMSTERDAM, InMemoryDB::default(), reverts)
+    }
+
+    /// [`evm`] under `spec`, on `database`.
+    fn evm_at<H: TxHandlerHooks<BaseEvmTypes> + 'static>(
+        spec: SpecId,
+        mut database: InMemoryDB,
+        reverts: bool,
+    ) -> TestEvm {
         database.insert_account_info(
             &CALLER,
             AccountInfo { balance: U256::from(u64::MAX), ..Default::default() },
@@ -1142,11 +1151,11 @@ mod before_initial_frame {
             AccountInfo::default().with_nonce(1).with_code(legacy_bytecode(code)),
         );
         TestEvm::new(
-            SpecId::AMSTERDAM,
+            spec,
             BlockEnvExt::default(),
             registry::<H>(),
             database,
-            Precompiles::base(SpecId::AMSTERDAM),
+            Precompiles::base(spec),
         )
     }
 
@@ -1214,12 +1223,38 @@ mod before_initial_frame {
         let mut evm = evm::<H>(reverts);
         let result = evm.transact(&tx(tx_type)).unwrap().commit();
         let slot = evm.state.storage_slot(&RECIPIENT, Word::ONE).unwrap().current();
-        let delegated = evm
-            .state
+        (result, slot, delegated(&mut evm))
+    }
+
+    /// Whether the authority is delegated.
+    fn delegated(evm: &mut TestEvm) -> bool {
+        evm.state
             .account_info_untracked(&AUTHORITY)
             .unwrap()
-            .is_some_and(|info| info.code_hash == Bytecode::new_eip7702(DELEGATE).hash_slow());
-        (result, slot, delegated)
+            .is_some_and(|info| info.code_hash == Bytecode::new_eip7702(DELEGATE).hash_slow())
+    }
+
+    /// EIP-7702's execution refund for the authorization of an existing account before
+    /// EIP-2780: the 25,000 charged per authorization less the 12,500 base cost.
+    const EXISTING_AUTHORITY_REFUND: u64 = 25_000 - 12_500;
+
+    /// [`evm`] under Prague, before EIP-2780, with an authority that already exists, so its
+    /// authorization earns the execution refund.
+    fn prague_eip7702_evm<H: TxHandlerHooks<BaseEvmTypes> + 'static>() -> TestEvm {
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&AUTHORITY, AccountInfo::default().with_balance(U256::ONE));
+        let evm = evm_at::<H>(SpecId::PRAGUE, database, false);
+        assert!(!evm.version().features.contains(EvmFeatures::EIP2780));
+        evm
+    }
+
+    /// Runs the EIP-7702 transaction on [`prague_eip7702_evm`] with hooks `H`: the result and
+    /// whether the authority was delegated.
+    fn run_prague_eip7702<H: TxHandlerHooks<BaseEvmTypes> + 'static>()
+    -> (TxResult<BaseEvmTypes>, bool) {
+        let mut evm = prague_eip7702_evm::<H>();
+        let result = evm.transact(&tx(4)).unwrap().commit();
+        (result, delegated(&mut evm))
     }
 
     /// The frame's starting gas the recipient returned.
@@ -1281,6 +1316,31 @@ mod before_initial_frame {
         }
     }
 
+    /// Settles every transaction without a frame, as [`Settle`] does, and records the
+    /// transaction-wide refund counter ([`Evm::tx_refunded`]) its settlement sees.
+    struct SettleReadingRefund;
+
+    impl TxHandlerHooks<BaseEvmTypes> for SettleReadingRefund {
+        fn before_initial_frame(
+            host: &mut Evm<'_, BaseEvmTypes>,
+            envelope: &TxEnvelope,
+            tx_gas: &mut GasTracker,
+        ) -> HandlerResult<Option<MessageResult<BaseEvmTypes>>> {
+            Settle::before_initial_frame(host, envelope, tx_gas)
+        }
+
+        fn settle_transaction(
+            host: &mut Evm<'_, BaseEvmTypes>,
+            envelope: &TxEnvelope,
+            gas: GasSettlement<BaseEvmTypes>,
+        ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+            SETTLED_REFUND.with(|refund| refund.set(Some(host.tx_refunded(0))));
+            <DefaultTxHandlerHooks as TxHandlerHooks<BaseEvmTypes>>::settle_transaction(
+                host, envelope, gas,
+            )
+        }
+    }
+
     /// The default hook runs once, after the transaction environment and the pre-execution
     /// changes, immediately before the first frame, on the gas the first frame starts from, and
     /// changes nothing.
@@ -1338,6 +1398,46 @@ mod before_initial_frame {
         assert_eq!(evm.state.storage_slot(&RECIPIENT, Word::ONE).unwrap().current(), Word::ZERO);
         let authority = evm.state.account_info_untracked(&AUTHORITY).unwrap();
         assert!(authority.as_ref().is_none_or(|info| info.is_empty()), "{authority:?}");
+    }
+
+    /// Before EIP-2780, an EIP-7702 transaction the hook settles keeps none of its delegations
+    /// and so earns no authorization refund: it uses its whole gas limit, as on a runtime
+    /// out-of-gas.
+    #[test]
+    fn a_pre_eip2780_transaction_settled_before_the_first_frame_earns_no_authorization_refund() {
+        let (result, delegated) = run_prague_eip7702::<Settle>();
+        assert!(!result.status);
+        assert_eq!(result.stop, InstrStop::OutOfGas);
+        assert!(!delegated);
+        assert_eq!(result.total_gas_spent, GAS_LIMIT);
+        assert_eq!((result.refunded, result.tx_gas_used()), (0, GAS_LIMIT));
+    }
+
+    /// Before EIP-2780, the settlement of a transaction the hook settles early sees no
+    /// authorization refund in the transaction-wide refund counter either.
+    #[test]
+    fn a_pre_eip2780_transaction_settled_before_the_first_frame_reports_no_authorization_refund() {
+        SETTLED_REFUND.with(|refund| refund.set(None));
+        let mut evm = prague_eip7702_evm::<SettleReadingRefund>();
+        // The counter is maintained while an inspector is installed.
+        evm.set_inspector(NoopInspector::default());
+        let result = evm.transact(&tx(4)).unwrap().commit();
+        assert_eq!(result.stop, InstrStop::OutOfGas);
+        assert_eq!(result.refunded, 0);
+        assert_eq!(SETTLED_REFUND.with(Cell::get), Some(0));
+    }
+
+    /// Before EIP-2780, the same transaction without the early settlement keeps its delegation
+    /// and earns its authorization refund.
+    #[test]
+    fn a_pre_eip2780_transaction_not_settled_early_earns_its_authorization_refund() {
+        let (result, delegated) = run_prague_eip7702::<DefaultTxHandlerHooks>();
+        assert!(result.status, "{result:?}");
+        assert!(delegated);
+        // The refund is below its cap, a fifth of the gas spent.
+        assert!(result.total_gas_spent >= 5 * EXISTING_AUTHORITY_REFUND, "{result:?}");
+        assert_eq!(result.refunded, EXISTING_AUTHORITY_REFUND);
+        assert_eq!(result.tx_gas_used(), result.total_gas_spent - EXISTING_AUTHORITY_REFUND);
     }
 }
 
