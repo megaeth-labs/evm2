@@ -12,6 +12,9 @@ use crate::{
 use core::fmt::Debug;
 use derive_where::derive_where;
 
+#[cfg(dispatch_match)]
+use crate::interpreter::dispatch::{BaseMatchLoops, MatchLoop};
+
 /// Runtime EVM type family.
 ///
 /// Defines the concrete host, transaction, runtime spec-id, and config selector types used by an
@@ -54,6 +57,14 @@ pub trait EvmTypesHost: Sized + 'static {
 
     /// Statically selected message lifecycle hooks; use `()` for the no-op policy.
     type MessageHooks: crate::MessageHooks<Self>;
+
+    /// The match loops of the base configs, built once in the crate that defines the types.
+    ///
+    /// Not public API: only `evm2` sets it, for `BaseEvmTypes`, so that the crates that use those
+    /// types link to its loops. Implementors must not override it.
+    #[cfg(dispatch_match)]
+    #[doc(hidden)]
+    const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> = None;
 
     /// Prices one state-gas schedule entry at the state location it creates or refills.
     ///
@@ -206,8 +217,12 @@ pub struct ExecutionConfig<T: EvmTypesHost> {
     opcode_config: &'static OpcodeConfig<T>,
     #[derive_where(skip)]
     pub(crate) instructions: &'static InstrTable<T>,
+    #[cfg(tco)]
     #[derive_where(skip)]
     pub(crate) inspect_instructions: &'static InstrTable<T>,
+    #[cfg(dispatch_match)]
+    #[derive_where(skip)]
+    pub(crate) match_loop: MatchLoop<T>,
 }
 
 impl<T: EvmTypesHost> ExecutionConfig<T> {
@@ -215,24 +230,53 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     ///
     /// This uses the selector's base inherited tables by passing `u32::MAX` as the custom-spec
     /// sentinel.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn for_base_spec<F: EvmConfigSelector<T>>(base_spec_id: SpecId) -> Self {
         Self::for_custom_spec::<F, { u32::MAX }>(base_spec_id)
     }
 
     /// Creates an execution config for selector custom spec `CUSTOM_SPEC_ID` and base `SpecId`.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn for_custom_spec<F: EvmConfigSelector<T>, const CUSTOM_SPEC_ID: u32>(
         base_spec_id: SpecId,
+    ) -> Self {
+        Self::for_selector::<F, CUSTOM_SPEC_ID>(
+            base_spec_id,
+            #[cfg(dispatch_match)]
+            SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::MATCH_LOOPS[base_spec_id as usize],
+        )
+    }
+
+    /// Creates an execution config for a base `SpecId` through [`BaseEvmConfigSelector`].
+    ///
+    /// Only this selector uses the shared match loops of [`BaseMatchLoops`].
+    #[inline]
+    pub(crate) const fn for_base_selector(base_spec_id: SpecId) -> Self {
+        Self::for_selector::<BaseEvmConfigSelector, { u32::MAX }>(
+            base_spec_id,
+            #[cfg(dispatch_match)]
+            BaseMatchLoops::<T>::LOOPS[base_spec_id as usize],
+        )
+    }
+
+    #[inline]
+    const fn for_selector<F: EvmConfigSelector<T>, const CUSTOM_SPEC_ID: u32>(
+        base_spec_id: SpecId,
+        #[cfg(dispatch_match)] match_loop: MatchLoop<T>,
     ) -> Self {
         let i = base_spec_id as usize;
         Self {
             base_spec_id,
             version: Version::new(base_spec_id),
             opcode_config: SelectorOpcodeConfig::<T, F, CUSTOM_SPEC_ID>::OPCODE_CONFIG[i],
-            instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
-            inspect_instructions:
-                &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
+            instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
+            #[cfg(tco)]
+            inspect_instructions: SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS
+                [i],
+            #[cfg(dispatch_match)]
+            match_loop,
         }
     }
 
@@ -245,7 +289,10 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
             version: Version::new(base_spec_id),
             opcode_config: C::OPCODE_CONFIG,
             instructions: ConfigInstrTables::<T, C>::INSTRUCTIONS,
+            #[cfg(tco)]
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
+            #[cfg(dispatch_match)]
+            match_loop: ConfigInstrTables::<T, C>::MATCH_LOOP,
         }
     }
 
@@ -326,6 +373,10 @@ impl EvmTypesHost for BaseEvmTypes {
     type BlockEnvExt = ();
     type Host<'a> = Evm<'a, Self>;
     type MessageHooks = ();
+
+    #[cfg(dispatch_match)]
+    const BASE_MATCH_LOOPS: Option<[MatchLoop<Self>; SpecId::COUNT]> =
+        Some(crate::interpreter::dispatch::base_match_loops::all());
 }
 
 /// Base EVM configuration for an inherited base specification ID.
@@ -347,6 +398,6 @@ impl<T: EvmTypesHost> EvmConfigSelector<T> for BaseEvmConfigSelector {
     type Config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32> = BaseEvmConfig<BASE_SPEC_ID>;
 
     fn execution_config(spec_id: T::SpecId) -> ExecutionConfig<T> {
-        ExecutionConfig::for_base_spec::<Self>(spec_id.into())
+        ExecutionConfig::for_base_selector(spec_id.into())
     }
 }

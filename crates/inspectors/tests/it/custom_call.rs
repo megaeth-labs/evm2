@@ -82,6 +82,7 @@ fn traces(call_op: u8) -> (DefaultFrame, VmTrace) {
     };
     let geth = run(TracingInspectorConfig::default_geth()).geth_builder().geth_traces(
         0,
+        false,
         Bytes::new(),
         Default::default(),
     );
@@ -144,7 +145,12 @@ fn struct_logs(call_op: u8) -> (Value, Value) {
     let raw = serde_json::to_value(raw.take_frame(&result)).unwrap();
     let mut typed = TracingInspector::new(TracingInspectorConfig::from_geth_config(&opts));
     let result = transact(call_op, &mut typed);
-    let typed = typed.geth_builder().geth_traces(result.tx_gas_used(), result.output, opts);
+    let typed = typed.geth_builder().geth_traces(
+        result.tx_gas_used(),
+        !result.is_success(),
+        result.output,
+        opts,
+    );
     (raw["structLogs"].clone(), serde_json::to_value(typed).unwrap()["structLogs"].clone())
 }
 

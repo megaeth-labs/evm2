@@ -15,7 +15,7 @@ use crate::{
 };
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY,
-    map::{AddressMap, B256Map, U256Map, hash_map::Entry},
+    map::{AddressMap, AddressSet, B256Map, U256Map, hash_map::Entry},
 };
 use core::convert::Infallible;
 
@@ -47,7 +47,8 @@ impl AccountStorageCache {
 /// Accounts and code are stored separately: accounts carry the code hash, and bytecode is keyed by
 /// that hash in [`Self::contracts`]. Account and storage entries are authoritative for this cache
 /// layer: a cached `None` account or wiped per-account storage cache shadows the wrapped database
-/// instead of falling through to it.
+/// instead of falling through to it. A cached `None` account does not shadow the storage of a
+/// database that [holds storage for absent accounts](DynDatabase::has_storage_for_absent_accounts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cache {
     /// Accounts keyed by address. `None` means the account is known to be absent/deleted.
@@ -58,6 +59,10 @@ pub struct Cache {
     pub storage: AddressMap<AccountStorageCache>,
     /// Cached block hashes keyed by block number.
     pub block_hashes: U256Map<B256>,
+    /// Accounts deleted by a committed transaction whose storage was then removed with
+    /// [`CacheDB::remove_account_storage`]. Their uncached storage reads zero until account info
+    /// is inserted for them again.
+    pub deleted: AddressSet,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
     pub _non_exhaustive: (),
 }
@@ -67,9 +72,12 @@ impl Cache {
     ///
     /// Incoming account entries replace existing ones, including `None` entries. An incoming
     /// storage wipe clears previously cached slots before inserting the incoming slots. Otherwise,
-    /// untouched slots and any existing storage wipe are preserved.
+    /// untouched slots and any existing storage wipe are preserved. Incoming deletions are kept,
+    /// and an incoming existing account clears an existing deletion.
     #[inline]
     pub fn merge(&mut self, other: Self) {
+        self.deleted.retain(|address| !matches!(other.accounts.get(address), Some(Some(_))));
+        self.deleted.extend(other.deleted);
         self.accounts.extend(other.accounts);
         self.contracts.extend(other.contracts);
         self.block_hashes.extend(other.block_hashes);
@@ -93,6 +101,7 @@ impl Default for Cache {
             contracts,
             storage: AddressMap::default(),
             block_hashes: U256Map::default(),
+            deleted: AddressSet::default(),
             _non_exhaustive: (),
         }
     }
@@ -113,10 +122,6 @@ pub struct CacheDB<ExtDB = EmptyDB> {
     /// Optional EIP-7928 Block Access List read/build state. Default is empty (no BAL attached and
     /// no builder), in which case reads go straight to the cache/database.
     pub bal_context: BalContext,
-    /// Reads uncached storage of an account the backing database reports as absent from the
-    /// backing database, as revm does, instead of answering zero without a read. Read sets
-    /// (stateless witnesses) then match revm's; values are the same for a consistent database.
-    pub read_absent_storage: bool,
     #[doc(hidden)] // Not public API. Please use an existing constructor.
     pub _non_exhaustive: (),
 }
@@ -132,13 +137,7 @@ impl<ExtDB> CacheDB<ExtDB> {
     /// Creates a new cache over a backing database.
     #[inline]
     pub fn new(db: ExtDB) -> Self {
-        Self {
-            cache: Cache::default(),
-            db,
-            bal_context: BalContext::new(),
-            read_absent_storage: false,
-            _non_exhaustive: (),
-        }
+        Self { cache: Cache::default(), db, bal_context: BalContext::new(), _non_exhaustive: () }
     }
 
     /// Applies borrowed state changes to this cache.
@@ -225,6 +224,7 @@ impl<ExtDB> CacheDB<ExtDB> {
         self.insert_contract(&mut info);
         info.code = None;
         self.cache.accounts.insert(*address, Some(info));
+        self.cache.deleted.remove(address);
     }
 
     /// Returns cached account info if the account exists in the cache.
@@ -241,16 +241,22 @@ impl<ExtDB> CacheDB<ExtDB> {
 
     /// Drops all cached storage for `address` and returns it.
     ///
-    /// This discards both read-cached slots and accepted (committed) writes, along with any
-    /// storage wipe marker, so later reads of the address fall through to the backing database.
-    /// Cached account info is kept.
+    /// This discards both read-cached slots and accepted (committed) writes, so later reads of the
+    /// address fall through to the backing database. Cached account info is kept.
     ///
-    /// Reads then fall through to the backing database, including for slots that a storage wipe
-    /// had zeroed, unless the account is cached as absent (for example after a committed
-    /// selfdestruct): those reads still return zero.
+    /// A storage wipe marker is dropped as well, so slots it had zeroed read from the backing
+    /// database again, unless the account is cached as absent (for example after a committed
+    /// selfdestruct): the deletion is kept in [`Cache::deleted`], so those reads still return zero
+    /// until account info is inserted again.
     #[inline]
     pub fn remove_account_storage(&mut self, address: &Address) -> Option<AccountStorageCache> {
-        self.cache.storage.remove(address)
+        let removed = self.cache.storage.remove(address);
+        if removed.as_ref().is_some_and(|storage| storage.wiped)
+            && self.cache.accounts.get(address).is_some_and(Option::is_none)
+        {
+            self.cache.deleted.insert(*address);
+        }
+        removed
     }
 
     /// Sets a historical block hash.
@@ -407,11 +413,10 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
                 match storage.slots.entry(*key) {
                     Entry::Occupied(slot) => Ok(*slot.get()),
                     Entry::Vacant(slot) => {
-                        if storage.wiped {
-                            return Ok(Word::ZERO);
-                        }
-                        if !self.read_absent_storage
-                            && self.cache.accounts.get(address).is_some_and(Option::is_none)
+                        if storage.wiped
+                            || self.cache.deleted.contains(address)
+                            || (self.cache.accounts.get(address).is_some_and(Option::is_none)
+                                && !self.db.has_storage_for_absent_accounts())
                         {
                             return Ok(Word::ZERO);
                         }
@@ -421,8 +426,9 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
                 }
             }
             Entry::Vacant(entry) => {
-                if !self.read_absent_storage
-                    && self.cache.accounts.get(address).is_some_and(Option::is_none)
+                if self.cache.deleted.contains(address)
+                    || (self.cache.accounts.get(address).is_some_and(Option::is_none)
+                        && !self.db.has_storage_for_absent_accounts())
                 {
                     return Ok(Word::ZERO);
                 }
@@ -441,6 +447,11 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
             Entry::Occupied(entry) => Ok(*entry.get()),
             Entry::Vacant(entry) => Ok(*entry.insert(self.db.get_block_hash(number)?)),
         }
+    }
+
+    #[inline]
+    fn has_storage_for_absent_accounts(&self) -> bool {
+        self.db.has_storage_for_absent_accounts()
     }
 }
 
@@ -482,6 +493,11 @@ mod typed {
         fn get_block_hash(&mut self, number: &Word) -> Result<B256, Self::Error> {
             DynDatabase::get_block_hash(self, number)
         }
+
+        #[inline]
+        fn has_storage_for_absent_accounts(&self) -> bool {
+            DynDatabase::has_storage_for_absent_accounts(self)
+        }
     }
 }
 
@@ -489,7 +505,10 @@ mod typed {
 mod tests {
     use super::*;
     use crate::{
-        evm::bal::{AccountBal, Bal, BalChanges, BlockAccessIndex},
+        evm::{
+            bal::{AccountBal, Bal, BalChanges, BlockAccessIndex},
+            db::DbStats,
+        },
         interpreter::op,
     };
     use alloc::{string::ToString, sync::Arc, vec};
@@ -552,6 +571,8 @@ mod tests {
         incoming.contracts.insert(hash, code.clone());
         incoming.block_hashes.insert(Word::ONE, hash);
         incoming.storage.entry(added).or_default().slots.insert(Word::ZERO, Word::ONE);
+        incoming.deleted.insert(address);
+        cache.deleted.insert(added);
         cache.merge(incoming);
 
         assert_eq!(cache.accounts[&address], None);
@@ -561,6 +582,7 @@ mod tests {
         assert_eq!(cache.block_hashes[&Word::ONE], hash);
         assert_eq!(cache.storage[&added].slots[&Word::ZERO], Word::ONE);
         assert!(!cache.storage[&added].wiped);
+        assert_eq!(cache.deleted, AddressSet::from_iter([address]));
     }
 
     #[derive(Debug, Default)]
@@ -600,6 +622,53 @@ mod tests {
         fn get_block_hash(&mut self, _number: &Word) -> Result<B256, Self::Error> {
             self.block_hash_loads += 1;
             Ok(self.block_hash)
+        }
+    }
+
+    /// An absent account with one storage value, which opts in through [`crate::evm::Database`].
+    struct AbsentSlot(Word);
+
+    impl crate::evm::Database for AbsentSlot {
+        type Error = Infallible;
+
+        fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+            crate::evm::DatabaseRef::get_account(self, address)
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Infallible> {
+            crate::evm::DatabaseRef::get_code_by_hash(self, code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Infallible> {
+            crate::evm::DatabaseRef::get_storage(self, address, key)
+        }
+
+        fn get_block_hash(&mut self, number: &Word) -> Result<B256, Infallible> {
+            crate::evm::DatabaseRef::get_block_hash(self, number)
+        }
+
+        fn has_storage_for_absent_accounts(&self) -> bool {
+            true
+        }
+    }
+
+    impl crate::evm::DatabaseRef for AbsentSlot {
+        type Error = Infallible;
+
+        fn get_account(&self, _address: &Address) -> Result<Option<AccountInfo>, Infallible> {
+            Ok(None)
+        }
+
+        fn get_code_by_hash(&self, _code_hash: &B256) -> Result<Bytecode, Infallible> {
+            Ok(Bytecode::default())
+        }
+
+        fn get_storage(&self, _address: &Address, _key: &Word) -> Result<Word, Infallible> {
+            Ok(self.0)
+        }
+
+        fn get_block_hash(&self, _number: &Word) -> Result<B256, Infallible> {
+            Ok(B256::ZERO)
         }
     }
 
@@ -659,25 +728,6 @@ mod tests {
         assert_eq!(cache.db.inner().block_hash_loads, 1);
     }
 
-    /// Uncached storage of an account the backing database reports absent is answered as zero
-    /// without a backing read by default, and read from the database with `read_absent_storage`,
-    /// whether the account has no cached storage yet or other slots of it are cached.
-    #[test]
-    fn absent_account_storage_is_read_only_when_asked() {
-        let address = Address::with_last_byte(1);
-        for read in [false, true] {
-            let mut cache = CacheDB::new(crate::evm::Db::new(CountingDB::default()));
-            cache.read_absent_storage = read;
-            assert!(cache.get_account(&address).unwrap().is_none());
-            assert_eq!(cache.get_storage(&address, &Word::from(1)).unwrap(), Word::ZERO);
-            assert_eq!(cache.db.inner().storage_loads, usize::from(read), "read={read}");
-            // A second slot: the account's storage entry now exists, the slot is not cached.
-            cache.cache.storage.entry(address).or_default();
-            assert_eq!(cache.get_storage(&address, &Word::from(2)).unwrap(), Word::ZERO);
-            assert_eq!(cache.db.inner().storage_loads, 2 * usize::from(read), "read={read}");
-        }
-    }
-
     #[test]
     fn cached_storage_write_overrides_cached_absent_account() {
         let address = Address::with_last_byte(1);
@@ -734,10 +784,67 @@ mod tests {
         cache.remove_account_storage(&other);
         assert_eq!(cache.get_storage(&other, &key).unwrap(), backing);
 
-        // An account cached as absent still shadows the backing database.
+        // An account cached as absent shadows the backing database, with or without cached slots.
         cache.cache.accounts.insert(other, None);
+        let loads = cache.db.inner().storage_loads;
+        assert_eq!(cache.get_storage(&other, &Word::ZERO).unwrap(), Word::ZERO);
         cache.remove_account_storage(&other);
         assert_eq!(cache.get_storage(&other, &key).unwrap(), Word::ZERO);
+        assert_eq!(cache.db.inner().storage_loads, loads);
+
+        // So does a deleted account once its wipe marker is removed.
+        cache.cache.storage.entry(other).or_default().wipe();
+        cache.cache.accounts.insert(other, None);
+        assert!(cache.remove_account_storage(&other).unwrap().wiped);
+        let loads = cache.db.inner().storage_loads;
+        assert_eq!(cache.get_storage(&other, &key).unwrap(), Word::ZERO);
+        assert_eq!(cache.db.inner().storage_loads, loads);
+        // The deletion is kept for a database that holds storage for absent accounts.
+        let mut clone = CacheDB::new(crate::evm::Db::new(AbsentSlot(backing)));
+        clone.cache = cache.cache.clone();
+        assert_eq!(clone.get_storage(&other, &key).unwrap(), Word::ZERO);
+        clone.insert_account_storage(&other, &Word::ZERO, &committed);
+        assert_eq!(clone.get_storage(&other, &key).unwrap(), Word::ZERO);
+        // Without a wipe marker left behind: nothing is left to remove, and the backing database is
+        // read once the account exists again.
+        assert!(cache.remove_account_storage(&other).is_none());
+        cache.insert_account_info(&other, AccountInfo::default());
+        assert_eq!(cache.get_storage(&other, &key).unwrap(), backing);
+
+        // Unless the backing database holds storage for absent accounts, also through wrappers.
+        let holds_absent_storage = || crate::evm::Db::new(AbsentSlot(backing));
+        let mut nested = CacheDB::new(CacheDB::new(holds_absent_storage()));
+        assert!(nested.get_account(&address).unwrap().is_none());
+        assert_eq!(nested.get_storage(&address, &key).unwrap(), backing);
+        let mut stats = CacheDB::new(DbStats::new(holds_absent_storage()));
+        assert!(stats.get_account(&address).unwrap().is_none());
+        assert_eq!(stats.get_storage(&address, &key).unwrap(), backing);
+        let mut typed = CacheDB::new(crate::evm::Db::new(CacheDB::new(holds_absent_storage())));
+        assert!(typed.get_account(&address).unwrap().is_none());
+        assert_eq!(typed.get_storage(&address, &key).unwrap(), backing);
+        let mut db = crate::evm::Db::new(AbsentSlot(backing));
+        let mut owned = CacheDB::new(&mut db);
+        assert!(owned.get_account(&address).unwrap().is_none());
+        assert_eq!(owned.get_storage(&address, &key).unwrap(), backing);
+        let mut shared = CacheDB::new(crate::evm::DbRef::new(&db));
+        assert!(shared.get_account(&address).unwrap().is_none());
+        assert_eq!(shared.get_storage(&address, &key).unwrap(), backing);
+
+        // Removing its cached storage keeps reading the backing database.
+        let mut cache = CacheDB::new(holds_absent_storage());
+        assert!(cache.get_account(&address).unwrap().is_none());
+        assert_eq!(cache.get_storage(&address, &key).unwrap(), backing);
+        assert_eq!(cache.get_storage(&address, &Word::ZERO).unwrap(), backing);
+        cache.remove_account_storage(&address);
+        assert_eq!(cache.get_storage(&address, &key).unwrap(), backing);
+
+        // A committed deletion wipes it, and the wipe survives removing the cached storage.
+        let mut pending = PendingState::default();
+        pending.insert_account(address, Some(AccountInfo::default()), None);
+        cache.commit_pending(&pending);
+        assert_eq!(cache.get_storage(&address, &key).unwrap(), Word::ZERO);
+        cache.remove_account_storage(&address);
+        assert_eq!(cache.get_storage(&address, &key).unwrap(), Word::ZERO);
     }
 
     #[test]
@@ -830,6 +937,26 @@ mod tests {
 
         // Storage slot 7 is served from the BAL, shadowing the database value (9).
         assert_eq!(cache.get_storage(&address, &Word::from(7)).unwrap(), Word::from(42));
+    }
+
+    #[test]
+    fn attached_bal_reads_account_removed_by_earlier_tx_as_absent() {
+        let address = Address::with_last_byte(1);
+        let mut cache = counting_cache();
+        // The transaction at index 1 removed the database account (balance 100, nonce 3).
+        let mut account = AccountBal::default();
+        account.account_info.balance =
+            BalChanges::new(vec![BalanceChange::new(BlockAccessIndex::new(1), Word::ZERO)]);
+        account.account_info.nonce =
+            BalChanges::new(vec![NonceChange::new(BlockAccessIndex::new(1), 0)]);
+        cache.bal_context =
+            BalContext::new().with_bal(Arc::new(Bal::from_iter([(address, account)])));
+
+        cache.bal_context.set_bal_index(BlockAccessIndex::new(1));
+        assert_eq!(cache.get_account(&address).unwrap().unwrap().nonce, 3);
+
+        cache.bal_context.set_bal_index(BlockAccessIndex::new(2));
+        assert_eq!(cache.get_account(&address).unwrap(), None);
     }
 
     #[test]
