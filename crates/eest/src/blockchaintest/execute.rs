@@ -38,7 +38,7 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bloom, Bytes, Signature, U256, aliases::U512};
 use alloy_rpc_types_eth::AccessList as RpcAccessList;
 use evm2::{
-    BaseEvmTypes, Evm, EvmTypes, Precompiles, SpecId, TxResult,
+    BaseEvmTypes, Evm, EvmTypes, InterpreterRunner, Precompiles, SpecId, TxResult,
     block::{
         BlockExecutor as _, BundleSource, ReceiptBuilder, ReceiptBuilderCtx,
         bundle_state::BundleRetention,
@@ -60,6 +60,7 @@ use std::{
     fmt::Write,
     mem,
     path::Path,
+    sync::Arc,
 };
 
 pub use crate::execution::ExecutionMode;
@@ -71,7 +72,7 @@ const ONE_ETHER: u128 = 1_000_000_000_000_000_000;
 const MAX_RLP_BLOCK_SIZE: usize = 10 * 1024 * 1024 - 2 * 1024 * 1024;
 
 /// Execution options for a single suite.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ExecuteConfig {
     /// Whether to run the harness checks that are not part of execution: comparing the final
     /// state with the fixture's `postState` (unexpected live accounts and non-zero storage are
@@ -99,6 +100,8 @@ pub struct ExecuteConfig {
     pub mode: ExecutionMode,
     /// Whether to print database method call counts.
     pub db_stats: bool,
+    /// Optional external interpreter runner installed on each EVM instance.
+    pub runner: Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>>,
 }
 
 impl Default for ExecuteConfig {
@@ -112,6 +115,7 @@ impl Default for ExecuteConfig {
             dump_state: false,
             mode: ExecutionMode::Interpreter,
             db_stats: false,
+            runner: None,
         }
     }
 }
@@ -144,7 +148,7 @@ pub(crate) fn execute_test_suites(
     config: ExecuteConfig,
 ) -> Result<ExecuteSummary, TestError> {
     let error_path = paths.first().map_or_else(|| Path::new("blockchain tests"), PathBuf::as_path);
-    let resources = ExecutionResources::new(config.mode)
+    let resources = ExecutionResources::new(config.mode, config.runner.clone())
         .map_err(|err| TestError::unknown(error_path, err.into()))?;
     let summary = compiled::run_files(paths.to_vec(), resources, move |path, resources| {
         let suite = fixture_io::read_blockchain(&path)
@@ -154,7 +158,7 @@ pub(crate) fn execute_test_suites(
         let file_summary = execute_suite_with_resources(
             &path,
             &suite,
-            config,
+            &config,
             &test_filter,
             &mut hook,
             &resources,
@@ -190,9 +194,9 @@ pub fn execute_suite(
     test_filter: &NameFilter,
     hook: &mut dyn Hook,
 ) -> Result<ExecuteSummary, TestError> {
-    let resources =
-        ExecutionResources::new(config.mode).map_err(|err| TestError::unknown(path, err.into()))?;
-    execute_suite_with_resources(path, suite, config, test_filter, hook, &resources)
+    let resources = ExecutionResources::new(config.mode, config.runner.clone())
+        .map_err(|err| TestError::unknown(path, err.into()))?;
+    execute_suite_with_resources(path, suite, &config, test_filter, hook, &resources)
 }
 
 /// Builds the pre-state database of a blockchain test case, including its seeded block hashes.
@@ -239,15 +243,15 @@ pub fn execute_case_on(
     config: ExecuteConfig,
     hook: &mut dyn Hook,
 ) -> Result<Option<B256>, TestError> {
-    let resources =
-        ExecutionResources::new(config.mode).map_err(|err| TestError::unknown(path, err.into()))?;
-    execute_case(path, name, test_case, database, config, hook, &resources)
+    let resources = ExecutionResources::new(config.mode, config.runner.clone())
+        .map_err(|err| TestError::unknown(path, err.into()))?;
+    execute_case(path, name, test_case, database, &config, hook, &resources)
 }
 
 fn execute_suite_with_resources(
     path: &Path,
     suite: &BlockchainTest,
-    config: ExecuteConfig,
+    config: &ExecuteConfig,
     test_filter: &NameFilter,
     hook: &mut dyn Hook,
     resources: &ExecutionResources,
@@ -301,7 +305,7 @@ fn execute_case(
     name: &str,
     test_case: &BlockchainTestCase,
     database: &mut InMemoryDB,
-    config: ExecuteConfig,
+    config: &ExecuteConfig,
     hook: &mut dyn Hook,
     resources: &ExecutionResources,
 ) -> Result<Option<B256>, TestError> {

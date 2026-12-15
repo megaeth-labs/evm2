@@ -183,6 +183,7 @@ fn replay_file(path: &Path, options: &ReplayOptions) -> Result<FileReplay> {
                     trace: options.trace,
                     print_json_outcome: options.print_json_outcome,
                     dump_state: options.dump_state,
+                    ..Default::default()
                 },
                 &options.test_filter,
             )

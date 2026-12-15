@@ -1,7 +1,8 @@
-use evm2::{BaseEvmTypes, Evm};
+use evm2::{BaseEvmTypes, Evm, InterpreterRunner};
+use std::{error::Error, fmt, sync::Arc};
+
 #[cfg(feature = "jit")]
 use evm2_jit_runtime::{evm2_evm::JitInterpreterRunner, runtime::JitBackend};
-use std::{error::Error, fmt};
 
 /// EEST execution backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,34 +57,45 @@ impl Error for ExecutionResourceError {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionResources {
+    runner: Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>>,
     #[cfg(feature = "jit")]
     backend: Option<JitBackend>,
 }
 
 impl ExecutionResources {
     #[cfg(feature = "jit")]
-    pub(crate) fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
+    pub(crate) fn new(
+        mode: ExecutionMode,
+        runner: Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>>,
+    ) -> Result<Self, ExecutionResourceError> {
         let backend = match mode {
+            _ if runner.is_some() => None,
             ExecutionMode::Interpreter => None,
             ExecutionMode::Jit | ExecutionMode::Aot => {
                 let aot = mode == ExecutionMode::Aot;
                 Some(crate::jit::make_backend(aot).map_err(ExecutionResourceError)?)
             }
         };
-        Ok(Self { backend })
+        Ok(Self { runner, backend })
     }
 
     #[cfg(not(feature = "jit"))]
-    pub(crate) const fn new(mode: ExecutionMode) -> Result<Self, ExecutionResourceError> {
+    pub(crate) const fn new(
+        mode: ExecutionMode,
+        runner: Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>>,
+    ) -> Result<Self, ExecutionResourceError> {
         let _ = mode;
-        Ok(Self {})
+        Ok(Self { runner })
     }
 
-    #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
+    pub(crate) fn configure_evm(&self, evm: &mut Evm<'_, BaseEvmTypes>) {
+        if let Some(runner) = &self.runner {
+            evm.set_shared_interpreter_runner(Arc::clone(runner));
+        }
+        #[cfg(feature = "jit")]
         if let Some(backend) = &self.backend {
-            _evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+            evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
         }
     }
 
@@ -120,10 +132,47 @@ impl ExecutionResources {
             );
         }
     }
+}
 
-    #[cfg(not(feature = "jit"))]
-    #[inline]
-    pub(crate) const fn configure_evm(&self, _evm: &mut Evm<'_, BaseEvmTypes>) {
-        let _ = self;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evm2::{
+        Precompiles, SpecId,
+        env::BlockEnvExt,
+        ethereum::ethereum_tx_registry,
+        evm::InMemoryDB,
+        interpreter::{InstrStop, Interpreter},
+    };
+
+    #[derive(Debug)]
+    struct DummyRunner;
+
+    impl InterpreterRunner<BaseEvmTypes> for DummyRunner {
+        fn run<'frame, 'host>(
+            &self,
+            _interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+            _host: &mut Evm<'host, BaseEvmTypes>,
+        ) -> Option<InstrStop> {
+            None
+        }
+    }
+
+    #[test]
+    fn configure_evm_installs_custom_shared_runner() {
+        let runner: Arc<dyn InterpreterRunner<BaseEvmTypes>> = Arc::new(DummyRunner);
+        let resources =
+            ExecutionResources::new(ExecutionMode::Interpreter, Some(Arc::clone(&runner))).unwrap();
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::CANCUN,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::CANCUN),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::CANCUN),
+        );
+
+        resources.configure_evm(&mut evm);
+        let installed = evm.clear_interpreter_runner().expect("runner should be installed");
+        assert!(Arc::ptr_eq(&installed, &runner));
     }
 }

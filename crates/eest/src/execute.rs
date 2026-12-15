@@ -25,7 +25,7 @@ use alloy_trie::{
 };
 use anstyle::{AnsiColor, Color, Style};
 use evm2::{
-    BaseEvmTypes, Evm, EvmTypes, Precompiles, SpecId, TxResult,
+    BaseEvmTypes, Evm, EvmTypes, InterpreterRunner, Precompiles, SpecId, TxResult,
     env::{BlockEnv, BlockEnvExt},
     ethereum::{RecoveredTxEnvelope, ethereum_tx_registry},
     evm::{
@@ -37,7 +37,7 @@ use evm2::{
 use serde_json::json;
 #[cfg(feature = "jit")]
 use std::path::PathBuf;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub use crate::execution::ExecutionMode;
 
@@ -65,7 +65,7 @@ struct SpecFailure {
 }
 
 /// Execution options for a single suite.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ExecuteConfig {
     /// Whether to print JSON outcome records.
     pub print_json_outcome: bool,
@@ -80,6 +80,8 @@ pub struct ExecuteConfig {
     pub mode: ExecutionMode,
     /// Whether to print database method call counts.
     pub db_stats: bool,
+    /// Optional external interpreter runner installed on each EVM instance.
+    pub runner: Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>>,
 }
 
 /// Per-file execution summary.
@@ -105,8 +107,9 @@ pub(crate) fn execute_test_suites(
     config: ExecuteConfig,
 ) -> Result<ExecuteSummary, TestError> {
     let error_path = paths.first().map_or_else(|| Path::new("state tests"), PathBuf::as_path);
-    let resources = ExecutionResources::new(config.mode)
+    let resources = ExecutionResources::new(config.mode, config.runner.clone())
         .map_err(|err| TestError::unknown(error_path, err.into()))?;
+    let db_stats = config.db_stats;
     let summary = compiled::run_files(paths.to_vec(), resources, move |path, resources| {
         let input = fixture_io::read_to_string(&path)
             .map_err(|err| TestError::unknown(path.as_path(), err.into()))?;
@@ -114,7 +117,7 @@ pub(crate) fn execute_test_suites(
         let file_summary = execute_str_with_resources(
             &path,
             &input,
-            config,
+            &config,
             &NameFilter::default(),
             &resources,
             &mut db_stats_counts,
@@ -126,7 +129,7 @@ pub(crate) fn execute_test_suites(
         })
     })?;
 
-    if config.db_stats {
+    if db_stats {
         print_db_stats(summary.db_stats_counts);
     }
 
@@ -149,13 +152,13 @@ pub fn execute_str_with_filter(
     config: ExecuteConfig,
     test_filter: &NameFilter,
 ) -> Result<ExecuteSummary, TestError> {
-    let resources =
-        ExecutionResources::new(config.mode).map_err(|err| TestError::unknown(path, err.into()))?;
+    let resources = ExecutionResources::new(config.mode, config.runner.clone())
+        .map_err(|err| TestError::unknown(path, err.into()))?;
     let mut db_stats_counts = DbStatsCounts::default();
     let summary = execute_str_with_resources(
         path,
         input,
-        config,
+        &config,
         test_filter,
         &resources,
         &mut db_stats_counts,
@@ -169,7 +172,7 @@ pub fn execute_str_with_filter(
 fn execute_str_with_resources(
     path: &Path,
     input: &str,
-    config: ExecuteConfig,
+    config: &ExecuteConfig,
     test_filter: &NameFilter,
     resources: &ExecutionResources,
     db_stats_counts: &mut DbStatsCounts,
@@ -192,7 +195,7 @@ fn execute_unit(
     path: &Path,
     name: &str,
     unit: TestUnit,
-    config: ExecuteConfig,
+    config: &ExecuteConfig,
     resources: &ExecutionResources,
     db_stats_counts: &mut DbStatsCounts,
 ) -> Result<(), TestError> {
@@ -252,7 +255,7 @@ fn validate_result(
     post: &Test,
     result: Result<SpecOutcome, Box<SpecFailure>>,
     spec: SpecId,
-    config: ExecuteConfig,
+    config: &ExecuteConfig,
 ) -> Result<(), TestError> {
     let error = match (&post.expect_exception, result) {
         (Some(_), Err(failure)) => {
@@ -851,7 +854,7 @@ mod tests {
             env.current_chain_id,
         )
         .unwrap();
-        let resources = ExecutionResources::new(mode).unwrap();
+        let resources = ExecutionResources::new(mode, None).unwrap();
         execute_spec(
             SpecId::CANCUN,
             parse_block(&env, Some(&BlobParams::cancun())),
@@ -919,7 +922,7 @@ mod tests {
             env.current_chain_id,
         )
         .unwrap();
-        let resources = ExecutionResources::new(mode).unwrap();
+        let resources = ExecutionResources::new(mode, None).unwrap();
         execute_spec(
             SpecId::AMSTERDAM,
             parse_block(&env, Some(&BlobParams::bpo2())),

@@ -1,7 +1,7 @@
 use super::{Gas, InstrStop, Result, Word};
 use crate::{utils::num_words, version::GasParams};
 use alloc::vec::Vec;
-use core::{cmp::min, fmt, hint::cold_path, ops::Range};
+use core::{cmp::min, fmt, hint::cold_path, mem::MaybeUninit, ops::Range};
 
 /// Linear EVM memory.
 pub struct Memory {
@@ -75,6 +75,40 @@ impl Memory {
     #[inline]
     pub fn clear(&mut self) {
         self.data.clear();
+    }
+
+    /// Returns the allocated memory capacity in bytes.
+    #[inline]
+    #[doc(hidden)]
+    pub const fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Reserves capacity for at least `additional` more bytes beyond the current length.
+    #[inline]
+    #[doc(hidden)]
+    pub fn reserve(&mut self, additional: usize) {
+        self.data.reserve(additional);
+    }
+
+    /// Returns the remaining spare capacity of memory as uninitialized bytes.
+    #[inline]
+    #[doc(hidden)]
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.data.spare_capacity_mut()
+    }
+
+    /// Forces the length of memory to `new_len`.
+    ///
+    /// # Safety
+    ///
+    /// - `new_len` must be less than or equal to [`Self::capacity`].
+    /// - The bytes at `old_len..new_len` must be initialized.
+    #[inline]
+    #[doc(hidden)]
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        // SAFETY: The caller guarantees `new_len <= self.capacity()` and initialized bytes.
+        unsafe { self.data.set_len(new_len) };
     }
 
     /// Frees the allocation beyond `capacity` bytes, keeping the contents if they fit.
@@ -344,5 +378,25 @@ mod tests {
             Err(InstrStop::MemoryLimitOOG)
         );
         assert_eq!(memory.len(), 0);
+    }
+
+    #[test]
+    fn reserve_spare_capacity_and_set_len_extend_memory() {
+        let mut memory = Memory::with_capacity(0);
+        assert_eq!(memory.capacity(), 0);
+
+        memory.reserve(64);
+        assert!(memory.capacity() >= 64);
+
+        let spare = memory.spare_capacity_mut();
+        assert!(spare.len() >= 64);
+        for (slot, byte) in spare.iter_mut().zip([0xde, 0xad, 0xbe, 0xef]) {
+            slot.write(byte);
+        }
+        // SAFETY: `4 <= capacity()` and the first 4 bytes were initialized above.
+        unsafe { memory.set_len(4) };
+
+        assert_eq!(memory.len(), 4);
+        assert_eq!(memory.as_slice(), [0xde, 0xad, 0xbe, 0xef]);
     }
 }

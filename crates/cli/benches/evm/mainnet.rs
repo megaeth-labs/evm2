@@ -65,7 +65,7 @@ impl PreparedBench {
                             case_name,
                             case,
                             database,
-                            config,
+                            config.clone(),
                             &mut BlockchainTestNoopHook,
                         )
                         .unwrap_or_else(|err| panic!("{} fixture replay failed: {err}", self.name)),
