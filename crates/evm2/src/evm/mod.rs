@@ -267,6 +267,9 @@ pub struct Evm<'a, T: EvmTypesHost> {
     /// Selfdestruct metadata recorded by [`Host::selfdestruct`] for a runner-executed frame.
     #[derive_where(skip)]
     pending_selfdestruct: Option<(Address, Address, Word)>,
+    /// Cached `inspector.inspector_config().steps() != OpcodeSet::EMPTY`, refreshed after hooks.
+    #[derive_where(skip)]
+    inspector_wants_steps: bool,
     /// Whether the active transaction opts into borrowing top-level call output directly from the
     /// pooled interpreter frame memory ([`Self::transact_borrowed`]). Restored on exit or unwind.
     #[derive_where(skip)]
@@ -442,6 +445,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             enclosing_refund: 0,
             running: false,
             pending_selfdestruct: None,
+            inspector_wants_steps: false,
             borrow_top_level_output: false,
             top_level_output_borrowed: false,
             #[cfg(feature = "async")]
@@ -1043,6 +1047,17 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.inspector.is_some()
     }
 
+    /// Returns whether an active inspector (owned or borrowed) requests per-opcode stepping.
+    #[inline]
+    pub fn inspector_wants_steps(&self) -> bool {
+        if !self.running
+            && let Some(InspectorSlot::Owned(inspector)) = &self.inspector
+        {
+            return inspector_uses_steps(&**inspector);
+        }
+        self.inspector_wants_steps
+    }
+
     #[inline]
     fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
         self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
@@ -1056,6 +1071,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // replacement while the hook is running.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
             inspector.log(log, guard.evm);
+            guard.evm.inspector_wants_steps = inspector_uses_steps(inspector);
         }
     }
 
@@ -1069,13 +1085,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // replacement while the hook is running.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
             inspector.selfdestruct(&contract, &target, &value, guard.evm);
+            guard.evm.inspector_wants_steps = inspector_uses_steps(inspector);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn inspector_uses_steps(inspector: &(dyn Inspector<T> + '_)) -> bool {
-        inspector.inspector_config().steps() != OpcodeSet::EMPTY
     }
 
     /// Returns whether emitted logs are observed: recorded in the transaction result
@@ -1163,6 +1174,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_boxed_inspector(&mut self, inspector: Box<dyn Inspector<T> + 'a>) {
         self.assert_inspector_mutable();
+        self.inspector_wants_steps = inspector_uses_steps(&*inspector);
         self.inspector = Some(InspectorSlot::Owned(inspector));
     }
 
@@ -1170,6 +1182,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn clear_inspector(&mut self) -> Option<Box<dyn Inspector<T> + 'a>> {
         self.assert_inspector_mutable();
+        self.inspector_wants_steps = false;
         match self.inspector.take()? {
             InspectorSlot::Owned(inspector) => Some(inspector),
             InspectorSlot::Borrowed(_) => unreachable!("borrowed inspector outlived its call"),
@@ -1187,6 +1200,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             InspectorSlot::Owned(inspector) => inspector.is::<I>(),
             InspectorSlot::Borrowed(_) => false,
         })?;
+        self.inspector_wants_steps = false;
         let InspectorSlot::Owned(i) = slot else { unreachable!("borrowed slot was filtered out") };
         Some(unsafe { Box::from_raw(Box::into_raw(i).cast::<I>()) })
     }
@@ -1329,6 +1343,12 @@ enum InspectorSlot<'a, T: EvmTypesHost> {
     Borrowed(NonNull<dyn Inspector<T>>),
 }
 
+#[cold]
+#[inline(never)]
+fn inspector_uses_steps<T: EvmTypesHost>(inspector: &(dyn Inspector<T> + '_)) -> bool {
+    inspector.inspector_config().steps() != OpcodeSet::EMPTY
+}
+
 impl<'a, T: EvmTypesHost> InspectorSlot<'a, T> {
     #[inline]
     fn as_dyn_mut(&mut self) -> &mut (dyn Inspector<T> + 'a) {
@@ -1353,12 +1373,15 @@ struct ScopedInspector<'scope, 'a, T: EvmTypesHost> {
     evm: &'scope mut Evm<'a, T>,
     inspector: NonNull<dyn Inspector<T>>,
     previous: Option<InspectorSlot<'a, T>>,
+    prev_wants_steps: bool,
     completed: bool,
 }
 
 impl<'scope, 'a, T: EvmTypesHost> ScopedInspector<'scope, 'a, T> {
     #[inline]
     fn install(evm: &'scope mut Evm<'a, T>, inspector: &mut (dyn Inspector<T> + '_)) -> Self {
+        let prev_wants_steps = evm.inspector_wants_steps;
+        evm.inspector_wants_steps = inspector_uses_steps(inspector);
         // SAFETY: Only the object lifetime bound is erased. The slot cannot be replaced or read
         // out while the inspector is installed: `ScopedInspector` holds `&mut Evm`, so user code
         // only touches the EVM from handlers and hooks, which run with `running` set, where
@@ -1372,7 +1395,7 @@ impl<'scope, 'a, T: EvmTypesHost> ScopedInspector<'scope, 'a, T> {
             )
         };
         let previous = evm.inspector.replace(InspectorSlot::Borrowed(inspector));
-        Self { evm, inspector, previous, completed: false }
+        Self { evm, inspector, previous, prev_wants_steps, completed: false }
     }
 }
 
@@ -1388,6 +1411,7 @@ impl<T: EvmTypesHost> Drop for ScopedInspector<'_, '_, T> {
             moved_borrowed_inspector();
         }
         self.evm.inspector = self.previous.take();
+        self.evm.inspector_wants_steps = self.prev_wants_steps;
         // A panic unwinding out of a frame skips its cleanup, which would leave this pointing at
         // a dropped interpreter.
         self.evm.current_frame = None;
@@ -1555,6 +1579,9 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         let outer_refund = self.enclosing_refund;
         let outer_frame = self.current_frame.take();
         let suspends_frame = nested && outer_frame.is_some();
+        if !nested && let Some(InspectorSlot::Owned(inspector)) = &self.inspector {
+            self.inspector_wants_steps = inspector_uses_steps(&**inspector);
+        }
         self.suspended_frames += u32::from(suspends_frame);
         self.enclosing_refund = 0;
         self.top_level_output_borrowed = false;
@@ -1754,6 +1781,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         } else {
             inspector.call(frame, message)
         };
+        guard.evm.inspector_wants_steps = inspector_uses_steps(inspector);
 
         let mut result = if let Some(error) = frame.take_error() {
             Err(error)
@@ -1769,6 +1797,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             } else {
                 inspector.call_end(frame, message, result);
             }
+            guard.evm.inspector_wants_steps = inspector_uses_steps(inspector);
         }
 
         if let Some(error) = frame.take_error() {
@@ -2147,8 +2176,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             }
         }
         guard.evm.inspect_initialize_interp(interp_ref);
-        let needs_steps =
-            guard.evm.active_inspector().is_some_and(|i| Self::inspector_uses_steps(i));
+        let needs_steps = guard.evm.active_inspector().is_some_and(|i| inspector_uses_steps(i));
+        guard.evm.inspector_wants_steps = needs_steps;
         let runner = (!needs_steps && !interp_ref.is_stopped_or_failed())
             .then(|| {
                 guard
@@ -2177,6 +2206,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // interpreter run; freshly re-borrowed here so no `&mut dyn Inspector` spans `runner`.
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
             let stop = interp_ref.run_inspect(guard.evm, inspector);
+            guard.evm.inspector_wants_steps = inspector_uses_steps(inspector);
             guard.evm.pending_selfdestruct = None;
             stop
         } else {
@@ -2196,6 +2226,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             // that the hook can access them.
             interp.prepare_run(self);
             inspector.initialize_interp(interp);
+            self.inspector_wants_steps = inspector_uses_steps(inspector);
         }
     }
 
@@ -7126,5 +7157,224 @@ mod tests {
             assert_eq!(r_step.calls.load(Ordering::Relaxed), 0);
             assert!(insp_step.step_count >= 1);
         }
+    }
+
+    #[test]
+    fn inspector_wants_steps_and_dynamic_mid_frame_fallback_resume() {
+        use crate::{
+            InspectorConfig,
+            interpreter::{Host, MessageExt, MessageKind},
+        };
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const CALLER: Address = Address::with_last_byte(0xf1);
+        const ROOT: Address = Address::with_last_byte(0xf2);
+        const TARGET: Address = Address::with_last_byte(0xf3);
+
+        // Root: PUSH1 10, STATICCALL(50_000, TARGET, 0, 0, 0, 0), ADD, PUSH1 0, MSTORE, RETURN(0, 32)
+        let root_code = vec![
+            op::PUSH1,
+            10, // pc 0..2: pushed below STATICCALL
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH1,
+            0xf3,
+            op::PUSH2,
+            0xc3,
+            0x50,
+            op::STATICCALL, // pc 11 -> next_pc = 12
+            op::ADD,        // pc 12: 10 + 1 = 11
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        const NEXT_PC_AFTER_CALL: usize = 12;
+
+        #[derive(Default)]
+        struct DynamicUpgradeInspector {
+            enable_steps: bool,
+            stepped_pcs: Vec<(Address, usize)>,
+            saw_target_call: bool,
+            host_wants_steps_in_call: Vec<bool>,
+            host_wants_steps_in_step: Vec<bool>,
+        }
+        impl Inspector<BaseEvmTypes> for DynamicUpgradeInspector {
+            fn inspector_config(&self) -> InspectorConfig {
+                if self.enable_steps {
+                    InspectorConfig::new()
+                } else {
+                    InspectorConfig::without_steps()
+                }
+            }
+            fn call(
+                &mut self,
+                interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message<BaseEvmTypes>,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                // Exercise calling `inspector_wants_steps()` from inside an active hook (zero aliasing).
+                self.host_wants_steps_in_call.push(interp.host().inspector_wants_steps());
+                if message.destination == TARGET {
+                    self.saw_target_call = true;
+                    self.enable_steps = true;
+                }
+                None
+            }
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                self.host_wants_steps_in_step.push(interp.host().inspector_wants_steps());
+                self.stepped_pcs.push((interp.message().destination, interp.pc()));
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct MidFallbackRunner {
+            runs: AtomicUsize,
+            saw_before: AtomicBool,
+            saw_after: AtomicBool,
+        }
+        impl InterpreterRunner<BaseEvmTypes> for MidFallbackRunner {
+            fn run<'frame, 'host>(
+                &self,
+                interp: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+                host: &mut Evm<'host, BaseEvmTypes>,
+            ) -> Option<InstrStop> {
+                if interp.message().destination != ROOT {
+                    return None;
+                }
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                assert!(!interp.is_stopped_or_failed());
+                self.saw_before.store(host.inspector_wants_steps(), Ordering::Relaxed);
+                let mut tracker = *interp.gas().tracker();
+                let mut child_msg: Message<BaseEvmTypes> = MessageExt {
+                    kind: MessageKind::StaticCall,
+                    depth: interp.message().depth + 1,
+                    gas_limit: 50_000,
+                    destination: TARGET,
+                    call_target: TARGET,
+                    caller: ROOT,
+                    caller_is_static: false,
+                    ..Default::default()
+                };
+                let res = host.execute_call(&mut tracker, &mut child_msg).unwrap();
+                *interp.gas_mut().tracker_mut() = tracker;
+                self.saw_after.store(host.inspector_wants_steps(), Ordering::Relaxed);
+                interp.stack_mut().push(Word::from(10)).unwrap();
+                interp.stack_mut().push(Word::from(u64::from(res.is_success()))).unwrap();
+                interp.set_pc(NEXT_PC_AFTER_CALL);
+                None
+            }
+        }
+
+        let make_evm = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &CALLER,
+                AccountInfo::default().with_balance(Word::from(1_000_000_000u64)),
+            );
+            db.insert_account_info(
+                &ROOT,
+                AccountInfo::default().with_code(Bytecode::new_legacy(root_code.clone().into())),
+            );
+            db.insert_account_info(
+                &TARGET,
+                AccountInfo::default()
+                    .with_code(Bytecode::new_legacy(Bytes::from_static(&[op::STOP]))),
+            );
+            Evm::<BaseEvmTypes>::new(
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                ethereum_tx_registry(SpecId::OSAKA),
+                db,
+                Precompiles::base(SpecId::OSAKA),
+            )
+        };
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 500_000,
+                to: TxKind::Call(ROOT),
+                ..Default::default()
+            }),
+            CALLER,
+        );
+
+        // Reference: pure interpreter without runner.
+        let mut evm_ref = make_evm();
+        let mut insp_ref = DynamicUpgradeInspector::default();
+        let res_ref = evm_ref.transact_with_inspector(&tx, &mut insp_ref).unwrap().discard();
+        assert_eq!(res_ref.stop, InstrStop::Return);
+        assert_eq!(Word::from_be_slice(&res_ref.output), Word::from(11));
+
+        // No inspector: `inspector_wants_steps()` is false.
+        let evm_plain = make_evm();
+        assert!(!evm_plain.inspector_wants_steps());
+
+        // Owned inspector: reflects initial non-stepping, dynamic upgrade, and post-tx stepping.
+        let mut evm_owned = make_evm();
+        let runner_owned = Arc::new(MidFallbackRunner::default());
+        evm_owned.set_shared_interpreter_runner(
+            Arc::clone(&runner_owned) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        evm_owned.set_inspector(DynamicUpgradeInspector::default());
+        assert!(!evm_owned.inspector_wants_steps());
+        let res_owned = evm_owned.transact(&tx).unwrap().discard();
+        assert!(evm_owned.inspector_wants_steps());
+        let insp_owned = evm_owned.clear_inspector_as::<DynamicUpgradeInspector>().unwrap();
+        assert_eq!(res_owned.stop, InstrStop::Return);
+        assert_eq!(Word::from_be_slice(&res_owned.output), Word::from(11));
+        assert_eq!(runner_owned.runs.load(Ordering::Relaxed), 1);
+        assert!(!runner_owned.saw_before.load(Ordering::Relaxed));
+        assert!(runner_owned.saw_after.load(Ordering::Relaxed));
+        assert!(insp_owned.saw_target_call);
+        assert_eq!(insp_owned.stepped_pcs, insp_ref.stepped_pcs);
+        assert_eq!(insp_owned.host_wants_steps_in_call, vec![false, false]);
+        assert!(insp_owned.host_wants_steps_in_step.iter().all(|&b| b));
+        assert!(!evm_owned.inspector_wants_steps());
+
+        // `inspector_mut()` edit between txs is reflected immediately and on the next tx.
+        evm_owned.set_inspector(DynamicUpgradeInspector::default());
+        assert!(!evm_owned.inspector_wants_steps());
+        evm_owned
+            .inspector_mut()
+            .unwrap()
+            .downcast_mut::<DynamicUpgradeInspector>()
+            .unwrap()
+            .enable_steps = true;
+        assert!(evm_owned.inspector_wants_steps());
+        let _ = evm_owned.clear_inspector();
+        assert!(!evm_owned.inspector_wants_steps());
+
+        // Borrowed inspector (`transact_with_inspector`): identical dynamic upgrade & resume.
+        let mut evm_borrowed = make_evm();
+        let runner_borrowed = Arc::new(MidFallbackRunner::default());
+        evm_borrowed.set_shared_interpreter_runner(
+            Arc::clone(&runner_borrowed) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        let mut insp_borrowed = DynamicUpgradeInspector::default();
+        let res_borrowed =
+            evm_borrowed.transact_with_inspector(&tx, &mut insp_borrowed).unwrap().discard();
+        assert_eq!(res_borrowed.stop, InstrStop::Return);
+        assert_eq!(Word::from_be_slice(&res_borrowed.output), Word::from(11));
+        assert_eq!(runner_borrowed.runs.load(Ordering::Relaxed), 1);
+        assert!(!runner_borrowed.saw_before.load(Ordering::Relaxed));
+        assert!(runner_borrowed.saw_after.load(Ordering::Relaxed));
+        assert!(insp_borrowed.saw_target_call);
+        assert_eq!(insp_borrowed.stepped_pcs, insp_ref.stepped_pcs);
+        assert_eq!(insp_borrowed.host_wants_steps_in_call, vec![false, false]);
+        assert!(insp_borrowed.host_wants_steps_in_step.iter().all(|&b| b));
+        assert!(!evm_borrowed.inspector_wants_steps());
+
+        // Direct `Interpreter::is_stopped_or_failed()` check.
+        let msg = Message::<BaseEvmTypes>::default();
+        let mut interp = Interpreter::<BaseEvmTypes>::new(&msg);
+        assert!(!interp.is_stopped_or_failed());
+        interp.set_stop(InstrStop::Revert);
+        assert!(interp.is_stopped_or_failed());
+        let mut interp_err = Interpreter::<BaseEvmTypes>::new(&msg);
+        let _ = interp_err.fail(ExecutionError::Fatal("boom".into()));
+        assert!(interp_err.is_stopped_or_failed());
     }
 }

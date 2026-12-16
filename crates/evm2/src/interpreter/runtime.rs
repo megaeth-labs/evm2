@@ -266,8 +266,9 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.gas
     }
 
+    /// Returns whether this frame has been stopped or failed by an error or inspector hook.
     #[inline]
-    pub(crate) const fn is_stopped_or_failed(&self) -> bool {
+    pub const fn is_stopped_or_failed(&self) -> bool {
         self.result.is_err() || self.error.is_some()
     }
 
