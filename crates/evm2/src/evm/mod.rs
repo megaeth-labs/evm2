@@ -113,7 +113,7 @@
 //! ```
 
 use self::{
-    inspector::{Inspector, boxed_inspector},
+    inspector::{Inspector, OpcodeSet, boxed_inspector},
     precompile::{PrecompileOutput, PrecompileProvider, boxed_precompile_provider},
 };
 use crate::{
@@ -264,6 +264,9 @@ pub struct Evm<'a, T: EvmTypesHost> {
     enclosing_refund: i64,
     #[derive_where(skip)]
     running: bool,
+    /// Selfdestruct metadata recorded by [`Host::selfdestruct`] for a runner-executed frame.
+    #[derive_where(skip)]
+    pending_selfdestruct: Option<(Address, Address, Word)>,
     /// Whether the active transaction opts into borrowing top-level call output directly from the
     /// pooled interpreter frame memory ([`Self::transact_borrowed`]). Restored on exit or unwind.
     #[derive_where(skip)]
@@ -438,6 +441,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             frame_checkpoint: None,
             enclosing_refund: 0,
             running: false,
+            pending_selfdestruct: None,
             borrow_top_level_output: false,
             top_level_output_borrowed: false,
             #[cfg(feature = "async")]
@@ -1033,6 +1037,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         }
     }
 
+    /// Returns whether an inspector (owned or borrowed) is actively inspecting execution.
+    #[inline]
+    pub const fn is_inspecting(&self) -> bool {
+        self.inspector.is_some()
+    }
+
     #[inline]
     fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
         self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
@@ -1047,6 +1057,25 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
             inspector.log(log, guard.evm);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inspect_pending_selfdestruct(&mut self) {
+        let Some((contract, target, value)) = self.pending_selfdestruct.take() else { return };
+        let guard = self.enter_execution();
+        if let Some(inspector) = guard.evm.active_inspector() {
+            // SAFETY: The inspector is stored in `self`; the execution guard prevents inspector
+            // replacement while the hook is running.
+            let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            inspector.selfdestruct(&contract, &target, &value, guard.evm);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inspector_uses_steps(inspector: &(dyn Inspector<T> + '_)) -> bool {
+        inspector.inspector_config().steps() != OpcodeSet::EMPTY
     }
 
     /// Returns whether emitted logs are observed: recorded in the transaction result
@@ -2118,26 +2147,38 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             }
         }
         guard.evm.inspect_initialize_interp(interp_ref);
-        let inspector = guard.evm.active_inspector().map(|inspector| {
-            // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
-            // interpreter run.
-            unsafe { trustme::decouple_lt_mut(inspector) }
-        });
-        let runner = guard
-            .evm
-            .interpreter_runner
-            .as_deref()
-            .filter(|_| guard.evm.runner_supported == Some(true))
-            .map(|r| {
-                // SAFETY: `ExecutionGuard` keeps `running` set so runner setters panic.
-                unsafe { trustme::decouple_lt(r) }
-            });
-        let stop = if let Some(inspector) = inspector {
-            interp_ref.run_inspect(guard.evm, inspector)
-        } else if let Some(runner) = runner
+        let needs_steps =
+            guard.evm.active_inspector().is_some_and(|i| Self::inspector_uses_steps(i));
+        let runner = (!needs_steps && !interp_ref.is_stopped_or_failed())
+            .then(|| {
+                guard
+                    .evm
+                    .interpreter_runner
+                    .as_deref()
+                    .filter(|_| guard.evm.runner_supported == Some(true))
+                    .map(|r| {
+                        // SAFETY: `ExecutionGuard` keeps `running` set so runner setters panic.
+                        unsafe { trustme::decouple_lt(r) }
+                    })
+            })
+            .flatten();
+        guard.evm.pending_selfdestruct = None;
+        let stop = if let Some(runner) = runner
             && let Some(stop) = runner.run(interp_ref, guard.evm)
         {
+            if stop == InstrStop::SelfDestruct && !interp_ref.has_error() {
+                guard.evm.inspect_pending_selfdestruct();
+            } else {
+                guard.evm.pending_selfdestruct = None;
+            }
             interp_ref.finish_run(stop)
+        } else if let Some(inspector) = guard.evm.active_inspector() {
+            // SAFETY: The inspector is stored in `self` and remains alive for the duration of the
+            // interpreter run; freshly re-borrowed here so no `&mut dyn Inspector` spans `runner`.
+            let inspector = unsafe { trustme::decouple_lt_mut(inspector) };
+            let stop = interp_ref.run_inspect(guard.evm, inspector);
+            guard.evm.pending_selfdestruct = None;
+            stop
         } else {
             interp_ref.run(guard.evm)
         };
@@ -2391,6 +2432,9 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         }
         if should_destroy {
             self.state.account(contract)?.mark_destructed();
+        }
+        if self.active_inspector().is_some() {
+            self.pending_selfdestruct = Some((*contract, *target, balance));
         }
         Ok(SelfDestructResult {
             had_value: !balance.is_zero(),
@@ -6647,5 +6691,440 @@ mod tests {
         assert!(exec_f.changes().account_info(&DEAD).is_some());
         let _ = exec_f.commit();
         assert!(evm_frontier.overlay_db().account_info(&DEAD).is_some());
+    }
+
+    #[test]
+    fn non_stepping_inspector_uses_runner_with_full_hook_parity() {
+        use crate::{
+            InspectorConfig,
+            interpreter::{Host, MessageExt, MessageKind},
+        };
+        use alloc::borrow::Cow;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const CALLER: Address = Address::with_last_byte(0xd1);
+        const ROOT: Address = Address::with_last_byte(0xd2);
+        const CHILD: Address = Address::with_last_byte(0xd3);
+        const BENEFICIARY: Address = Address::with_last_byte(0xd4);
+        const TOPIC: B256 = B256::repeat_byte(0x42);
+        const SD_VALUE: Word = Word::from_limbs([777, 0, 0, 0]);
+        const INIT_CODE: &[u8] = &[op::PUSH1, 1, op::PUSH1, 0, op::RETURN];
+
+        // Root bytecode: SSTORE(1, 0) [refund], LOG1(0, 0, TOPIC),
+        // CALL(100_000, CHILD, 0, 0, 0, 0, 0), CREATE(0, 0, 5) with INIT_CODE in mem, STOP.
+        let mut root_code = Vec::new();
+        root_code.extend_from_slice(&[op::PUSH1, 0, op::PUSH1, 1, op::SSTORE]);
+        root_code.push(op::PUSH32);
+        root_code.extend_from_slice(TOPIC.as_slice());
+        root_code.extend_from_slice(&[op::PUSH1, 0, op::PUSH1, 0, op::LOG1]);
+        root_code.extend_from_slice(&[op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 0]);
+        root_code.extend_from_slice(&[op::PUSH1, 0]);
+        root_code.push(op::PUSH20);
+        root_code.extend_from_slice(CHILD.as_slice());
+        root_code.extend_from_slice(&[op::PUSH3, 0x01, 0x86, 0xa0, op::CALL, op::POP]);
+        // Write INIT_CODE (5 bytes) at mem[0..5] via PUSH5 + PUSH1 216 + SHL + MSTORE
+        let mut word = [0u8; 32];
+        word[..INIT_CODE.len()].copy_from_slice(INIT_CODE);
+        root_code.push(op::PUSH32);
+        root_code.extend_from_slice(&word);
+        root_code.extend_from_slice(&[op::PUSH1, 0, op::MSTORE]);
+        root_code.extend_from_slice(&[
+            op::PUSH1,
+            INIT_CODE.len() as u8,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0,
+            op::CREATE,
+            op::POP,
+            op::STOP,
+        ]);
+
+        // Child bytecode: LOG0(0, 0), SELFDESTRUCT(BENEFICIARY).
+        let mut child_code = Vec::new();
+        child_code.extend_from_slice(&[op::PUSH1, 0, op::PUSH1, 0, op::LOG0]);
+        child_code.push(op::PUSH20);
+        child_code.extend_from_slice(BENEFICIARY.as_slice());
+        child_code.push(op::SELFDESTRUCT);
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct HookTrace {
+            events: Vec<String>,
+        }
+        impl Inspector<BaseEvmTypes> for HookTrace {
+            fn inspector_config(&self) -> InspectorConfig {
+                InspectorConfig::without_steps()
+            }
+            fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                let d = interp.message().depth;
+                let dest = interp.message().destination;
+                let frame_ref = interp.gas().refunded();
+                let ref_now = interp.host().tx_refunded(frame_ref);
+                self.events.push(format!("init:{d}:{dest:?}:ref={ref_now}"));
+            }
+            fn log(&mut self, log: &Log, _host: &mut Evm<'_, BaseEvmTypes>) {
+                self.events.push(format!("log:{:?}:{}", log.address, log.topics().len()));
+            }
+            fn call(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message<BaseEvmTypes>,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.events.push(format!("call:{}:{:?}", message.depth, message.destination));
+                None
+            }
+            fn call_end(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &Message<BaseEvmTypes>,
+                result: &mut MessageResult<BaseEvmTypes>,
+            ) {
+                self.events.push(format!(
+                    "call_end:{}:{:?}:{:?}",
+                    message.depth, message.destination, result.stop
+                ));
+            }
+            fn create(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &mut Message<BaseEvmTypes>,
+            ) -> Option<MessageResult<BaseEvmTypes>> {
+                self.events.push(format!("create:{}:{:?}", message.depth, message.destination));
+                None
+            }
+            fn create_end(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                message: &Message<BaseEvmTypes>,
+                result: &mut MessageResult<BaseEvmTypes>,
+            ) {
+                self.events.push(format!(
+                    "create_end:{}:{:?}:{:?}",
+                    message.depth, message.destination, result.stop
+                ));
+            }
+            fn selfdestruct(
+                &mut self,
+                contract: &Address,
+                target: &Address,
+                value: &Word,
+                _host: &mut Evm<'_, BaseEvmTypes>,
+            ) {
+                self.events.push(format!("sd:{contract:?}->{target:?}:{value}"));
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ParityRunner {
+            frames_run: AtomicUsize,
+            saw_is_inspecting: AtomicBool,
+        }
+        impl InterpreterRunner<BaseEvmTypes> for ParityRunner {
+            fn run<'frame, 'host>(
+                &self,
+                interp: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+                host: &mut Evm<'host, BaseEvmTypes>,
+            ) -> Option<InstrStop> {
+                self.frames_run.fetch_add(1, Ordering::Relaxed);
+                if host.is_inspecting() {
+                    self.saw_is_inspecting.store(true, Ordering::Relaxed);
+                }
+                let dest = interp.message().destination;
+                let depth = interp.message().depth;
+                if dest == ROOT {
+                    let sstore = host.sstore(&ROOT, &Word::from(1), &Word::ZERO, false).unwrap();
+                    let gp = &host.execution_config().version().gas_params;
+                    interp.gas_mut().record_refund(gp.sstore_refund(true, &sstore));
+                    Host::log(host, &ROOT, Cow::Borrowed(&[TOPIC]), Cow::Borrowed(&[]));
+                    let mut tracker = *interp.gas().tracker();
+                    let mut child_msg: Message<BaseEvmTypes> = MessageExt {
+                        kind: MessageKind::Call,
+                        depth: depth + 1,
+                        gas_limit: 100_000,
+                        destination: CHILD,
+                        call_target: CHILD,
+                        caller: ROOT,
+                        ..Default::default()
+                    };
+                    let _ = host.execute_call(&mut tracker, &mut child_msg).unwrap();
+                    let caller_nonce = host.load_account(&ROOT, false, false).unwrap().nonce;
+                    let created_dest = crate::interpreter::derive_create_destination(
+                        MessageKind::Create,
+                        &ROOT,
+                        &B256::ZERO,
+                        INIT_CODE,
+                        caller_nonce,
+                    );
+                    let mut create_msg: Message<BaseEvmTypes> = MessageExt {
+                        kind: MessageKind::Create,
+                        depth: depth + 1,
+                        gas_limit: 100_000,
+                        destination: created_dest,
+                        call_target: created_dest,
+                        caller: ROOT,
+                        code: Bytecode::new_legacy(Bytes::from_static(INIT_CODE)),
+                        code_address: created_dest,
+                        input: Bytes::from_static(INIT_CODE).into(),
+                        ..Default::default()
+                    };
+                    let _ = host.execute_message(&mut create_msg).unwrap();
+                    *interp.gas_mut().tracker_mut() = tracker;
+                    Some(InstrStop::Stop)
+                } else if dest == CHILD {
+                    Host::log(host, &CHILD, Cow::Borrowed(&[]), Cow::Borrowed(&[]));
+                    let _ = host.selfdestruct(&CHILD, &BENEFICIARY, false).unwrap();
+                    Some(InstrStop::SelfDestruct)
+                } else {
+                    // Initcode frame: return 1 zero byte.
+                    interp.memory_mut().resize(0, 32).unwrap();
+                    interp.set_output(0..1);
+                    Some(InstrStop::Return)
+                }
+            }
+        }
+
+        let make_db = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &CALLER,
+                AccountInfo::default().with_balance(Word::from(1_000_000_000u64)),
+            );
+            db.insert_account_info(
+                &ROOT,
+                AccountInfo::default()
+                    .with_nonce(1)
+                    .with_code(Bytecode::new_legacy(root_code.clone().into())),
+            );
+            db.insert_account_storage(&ROOT, &Word::from(1), &Word::from(99));
+            db.insert_account_info(
+                &CHILD,
+                AccountInfo::default()
+                    .with_balance(SD_VALUE)
+                    .with_code(Bytecode::new_legacy(child_code.clone().into())),
+            );
+            db
+        };
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 1_000_000,
+                to: TxKind::Call(ROOT),
+                ..Default::default()
+            }),
+            CALLER,
+        );
+
+        // Reference: interpreter + owned inspector.
+        let mut evm_ref = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            make_db(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm_ref.set_inspector(HookTrace::default());
+        let res_ref = evm_ref.transact(&tx).unwrap().commit();
+        let trace_ref = *evm_ref.clear_inspector_as::<HookTrace>().unwrap();
+        assert!(trace_ref.events.iter().any(|e| e.starts_with("sd:")));
+        assert!(trace_ref.events.iter().any(|e| e.contains("ref=4800")), "{:?}", trace_ref.events);
+
+        // Owned inspector + runner.
+        let runner_owned = Arc::new(ParityRunner::default());
+        let mut evm_owned = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            make_db(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm_owned.set_shared_interpreter_runner(
+            Arc::clone(&runner_owned) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        evm_owned.set_inspector(HookTrace::default());
+        let res_owned = evm_owned.transact(&tx).unwrap().commit();
+        let trace_owned = *evm_owned.clear_inspector_as::<HookTrace>().unwrap();
+        assert_eq!(res_owned.is_success(), res_ref.is_success());
+        assert_eq!(trace_owned, trace_ref);
+        assert_eq!(runner_owned.frames_run.load(Ordering::Relaxed), 3);
+        assert!(runner_owned.saw_is_inspecting.load(Ordering::Relaxed));
+
+        // Borrowed inspector (`transact_with_inspector`) + runner.
+        let runner_borrowed = Arc::new(ParityRunner::default());
+        let mut evm_borrowed = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            make_db(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm_borrowed.set_shared_interpreter_runner(
+            Arc::clone(&runner_borrowed) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        let mut trace_borrowed = HookTrace::default();
+        let res_borrowed =
+            evm_borrowed.transact_with_inspector(&tx, &mut trace_borrowed).unwrap().commit();
+        assert_eq!(res_borrowed.is_success(), res_ref.is_success());
+        assert_eq!(trace_borrowed, trace_ref);
+        assert_eq!(runner_borrowed.frames_run.load(Ordering::Relaxed), 3);
+        assert!(runner_borrowed.saw_is_inspecting.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn non_stepping_and_stepping_inspector_runner_edge_cases() {
+        use crate::{InspectorConfig, interpreter::Host};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        const CALLER: Address = Address::with_last_byte(0xe1);
+        const CONTRACT: Address = Address::with_last_byte(0xe2);
+        const TARGET: Address = Address::with_last_byte(0xe3);
+
+        let mut sd_code = Vec::new();
+        sd_code.push(op::PUSH20);
+        sd_code.extend_from_slice(TARGET.as_slice());
+        sd_code.push(op::SELFDESTRUCT);
+
+        let make_evm = |code: Vec<u8>| {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &CALLER,
+                AccountInfo::default().with_balance(Word::from(1_000_000_000u64)),
+            );
+            db.insert_account_info(
+                &CONTRACT,
+                AccountInfo::default()
+                    .with_balance(Word::from(55))
+                    .with_code(Bytecode::new_legacy(code.into())),
+            );
+            Evm::<BaseEvmTypes>::new(
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                ethereum_tx_registry(SpecId::OSAKA),
+                db,
+                Precompiles::base(SpecId::OSAKA),
+            )
+        };
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 500_000,
+                to: TxKind::Call(CONTRACT),
+                ..Default::default()
+            }),
+            CALLER,
+        );
+
+        #[derive(Default)]
+        struct EdgeInspector {
+            steps: OpcodeSet,
+            stop_in_init: bool,
+            sd_count: usize,
+            log_count: usize,
+            step_count: usize,
+        }
+        impl Inspector<BaseEvmTypes> for EdgeInspector {
+            fn inspector_config(&self) -> InspectorConfig {
+                InspectorConfig::without_steps().with_steps(self.steps)
+            }
+            fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                if self.stop_in_init {
+                    interp.set_stop(InstrStop::Revert);
+                }
+            }
+            fn step(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+                self.step_count += 1;
+            }
+            fn log(&mut self, _log: &Log, _host: &mut Evm<'_, BaseEvmTypes>) {
+                self.log_count += 1;
+            }
+            fn selfdestruct(
+                &mut self,
+                _contract: &Address,
+                _target: &Address,
+                _value: &Word,
+                _host: &mut Evm<'_, BaseEvmTypes>,
+            ) {
+                self.sd_count += 1;
+            }
+        }
+
+        #[derive(Debug)]
+        struct ModeRunner {
+            mode: u8, // 0 = OOG after host.selfdestruct, 1 = log + fallback None, 2 = simple STOP
+            calls: AtomicUsize,
+        }
+        impl InterpreterRunner<BaseEvmTypes> for ModeRunner {
+            fn run<'frame, 'host>(
+                &self,
+                _interp: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+                host: &mut Evm<'host, BaseEvmTypes>,
+            ) -> Option<InstrStop> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                match self.mode {
+                    0 => {
+                        let _ = host.selfdestruct(&CONTRACT, &TARGET, false).unwrap();
+                        Some(InstrStop::OutOfGas)
+                    }
+                    1 => {
+                        Host::log(
+                            host,
+                            &CONTRACT,
+                            alloc::borrow::Cow::Borrowed(&[]),
+                            alloc::borrow::Cow::Borrowed(&[]),
+                        );
+                        None
+                    }
+                    _ => Some(InstrStop::Stop),
+                }
+            }
+        }
+
+        // 1. OOG after `host.selfdestruct`: `Inspector::selfdestruct` MUST NOT fire.
+        let r0 = Arc::new(ModeRunner { mode: 0, calls: AtomicUsize::new(0) });
+        let mut evm0 = make_evm(sd_code.clone());
+        evm0.set_shared_interpreter_runner(
+            Arc::clone(&r0) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        let mut insp0 = EdgeInspector::default();
+        let res0 = evm0.transact_with_inspector(&tx, &mut insp0).unwrap().discard();
+        assert_eq!(res0.stop, InstrStop::OutOfGas);
+        assert_eq!(r0.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(insp0.sd_count, 0);
+
+        // 2. `initialize_interp` calling `interp.stop(Revert)`: runner MUST NOT run.
+        let r_init = Arc::new(ModeRunner { mode: 2, calls: AtomicUsize::new(0) });
+        let mut evm_init = make_evm(sd_code.clone());
+        evm_init.set_shared_interpreter_runner(
+            Arc::clone(&r_init) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        let mut insp_init = EdgeInspector { stop_in_init: true, ..Default::default() };
+        let res_init = evm_init.transact_with_inspector(&tx, &mut insp_init).unwrap().discard();
+        assert_eq!(res_init.stop, InstrStop::Revert);
+        assert_eq!(r_init.calls.load(Ordering::Relaxed), 0);
+
+        // 3. Runner emitting `Host::log` then returning `None` (post-hook mid-frame fallback to
+        //    `run_inspect`): both `log` and `selfdestruct` fire ONCE with fresh inspector borrow.
+        let r_fb = Arc::new(ModeRunner { mode: 1, calls: AtomicUsize::new(0) });
+        let mut evm_fb = make_evm(sd_code.clone());
+        evm_fb.set_shared_interpreter_runner(
+            Arc::clone(&r_fb) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+        );
+        let mut insp_fb = EdgeInspector::default();
+        let res_fb = evm_fb.transact_with_inspector(&tx, &mut insp_fb).unwrap().discard();
+        assert_eq!(res_fb.stop, InstrStop::SelfDestruct);
+        assert_eq!(r_fb.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(insp_fb.log_count, 1);
+        assert_eq!(insp_fb.sd_count, 1);
+
+        // 4. Stepping inspectors (ALL and sparse) bypass runner (`calls == 0`).
+        for steps in [OpcodeSet::ALL, [op::ADD].into_iter().collect()] {
+            let r_step = Arc::new(ModeRunner { mode: 2, calls: AtomicUsize::new(0) });
+            let mut evm_step = make_evm(vec![op::PUSH1, 2, op::PUSH1, 3, op::ADD, op::STOP]);
+            evm_step.set_shared_interpreter_runner(
+                Arc::clone(&r_step) as Arc<dyn InterpreterRunner<BaseEvmTypes>>
+            );
+            let mut insp_step = EdgeInspector { steps, ..Default::default() };
+            let res_step = evm_step.transact_with_inspector(&tx, &mut insp_step).unwrap().discard();
+            assert_eq!(res_step.stop, InstrStop::Stop);
+            assert_eq!(r_step.calls.load(Ordering::Relaxed), 0);
+            assert!(insp_step.step_count >= 1);
+        }
     }
 }

@@ -266,6 +266,16 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.gas
     }
 
+    #[inline]
+    pub(crate) const fn is_stopped_or_failed(&self) -> bool {
+        self.result.is_err() || self.error.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// Returns a reference to the current gas state.
     #[inline]
     pub const fn gas_mut(&mut self) -> &mut Gas {
