@@ -322,7 +322,7 @@ impl Drop for AccountHandle<'_, '_> {
     #[inline]
     fn drop(&mut self) {
         if let Some(entry) = self.snapshot.take() {
-            self.inner.journal.push(entry);
+            self.inner.push_account_change(entry);
         }
     }
 }
@@ -362,9 +362,15 @@ impl<'a, 'db> AccountHandle<'a, 'db> {
     #[inline]
     fn record_change(&mut self) {
         if self.snapshot.is_none() {
+            let orig = self.tracked.original.as_ref();
+            let previous = self.tracked.present.as_ref().map(|a| {
+                let drop_code = a.code.is_some()
+                    && orig.is_some_and(|o| o.code_hash == a.code_hash && o.code.is_none());
+                if drop_code { a.clone_no_code() } else { a.clone() }
+            });
             self.snapshot = Some(JournalEntry::AccountChange {
                 address: self.address,
-                previous: self.tracked.present.clone(),
+                previous,
                 previous_flags: self.tracked.flags,
             });
         }

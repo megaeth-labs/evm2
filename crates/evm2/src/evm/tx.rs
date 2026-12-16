@@ -7,7 +7,7 @@ use super::{
 use crate::{EvmTypesHost, interpreter::InstrStop};
 use alloc::vec::Vec;
 use alloy_primitives::{Address, Bytes, Log};
-use core::fmt;
+use core::{cell::Cell, fmt, marker::PhantomData};
 use derive_where::derive_where;
 
 /// Transaction execution result without an owned state diff for an EVM type family.
@@ -162,6 +162,7 @@ impl<E> TxResultExt<E> {
 /// [`PendingState`] a transaction detaches into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StateStatus {
+    Unfinalized,
     Present,
     Cleared,
 }
@@ -182,10 +183,19 @@ enum StateStatus {
 /// Dropping `ExecutedTx` without calling one of those methods is equivalent to [`Self::discard`].
 #[must_use = "executed transaction state must be committed, discarded, or detached"]
 pub struct ExecutedTx<'evm, 'host, T: EvmTypesHost = crate::BaseEvmTypes> {
-    evm: &'evm mut Evm<'host, T>,
+    evm: *mut Evm<'host, T>,
     result: Option<TxResult<T>>,
-    state: StateStatus,
+    state: Cell<StateStatus>,
     output_borrowed: bool,
+    _evm: PhantomData<&'evm mut Evm<'host, T>>,
+}
+
+// SAFETY: Holds exclusive `&'evm mut Evm` (and `!Sync` via `Cell`).
+unsafe impl<'evm, 'host, T: EvmTypesHost> Send for ExecutedTx<'evm, 'host, T>
+where
+    &'evm mut Evm<'host, T>: Send,
+    TxResult<T>: Send,
+{
 }
 
 impl<T: EvmTypesHost> fmt::Debug for ExecutedTx<'_, '_, T> {
@@ -201,20 +211,36 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     pub(crate) const fn from_result_with_borrowed_output(
         evm: &'evm mut Evm<'host, T>,
         result: TxResult<T>,
-        has_pending_state: bool,
+        finalized: bool,
         output_borrowed: bool,
     ) -> Self {
-        Self {
-            evm,
-            result: Some(result),
-            state: if has_pending_state { StateStatus::Present } else { StateStatus::Cleared },
-            output_borrowed,
-        }
+        let state =
+            Cell::new(if finalized { StateStatus::Present } else { StateStatus::Unfinalized });
+        Self { evm, result: Some(result), state, output_borrowed, _evm: PhantomData }
     }
 
     #[inline]
     fn has_pending_state(&self) -> bool {
-        self.state == StateStatus::Present
+        self.state.get() != StateStatus::Cleared
+    }
+
+    #[inline]
+    fn evm_mut(&mut self) -> &mut Evm<'host, T> {
+        // SAFETY: `&mut self` grants exclusive access to the borrowed EVM.
+        unsafe { &mut *self.evm }
+    }
+
+    #[inline]
+    fn ensure_finalized(&self) {
+        if self.state.get() == StateStatus::Unfinalized {
+            core::hint::cold_path();
+            // SAFETY: Disjoint raw field projections (`execution_config`, `state`); no `&State` exists.
+            unsafe {
+                let version = (*self.evm).execution_config.version();
+                let _ = (*self.evm).state.finalize_transaction(version);
+            }
+            self.state.set(StateStatus::Present);
+        }
     }
 
     #[inline]
@@ -222,7 +248,8 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
         let mut result = self.result.take().expect("executed transaction result was already taken");
         if self.output_borrowed {
             if result.output.is_empty() {
-                result.output = Bytes::copy_from_slice(self.evm.interpreter_pool.last_output());
+                result.output =
+                    Bytes::copy_from_slice(self.evm_mut().interpreter_pool.last_output());
             }
             self.output_borrowed = false;
         }
@@ -232,26 +259,28 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     #[inline]
     fn clear_pending_state(&mut self) {
         if self.has_pending_state() {
-            self.evm.state.clear_transaction_state();
-            self.state = StateStatus::Cleared;
+            self.evm_mut().state.clear_transaction_state();
+            self.state.set(StateStatus::Cleared);
         }
     }
 
     #[inline]
     fn commit_pending_state(&mut self) {
         if self.has_pending_state() {
-            self.evm.state.commit_transaction();
-            self.evm.state.clear_transaction_state();
-            self.state = StateStatus::Cleared;
+            self.ensure_finalized();
+            self.evm_mut().state.commit_transaction();
+            self.evm_mut().state.clear_transaction_state();
+            self.state.set(StateStatus::Cleared);
         }
     }
 
     #[inline]
     fn take_pending_state(&mut self) -> PendingState {
         if self.has_pending_state() {
-            let pending = self.evm.state.take_pending_state();
-            self.evm.state.clear_transaction_state();
-            self.state = StateStatus::Cleared;
+            self.ensure_finalized();
+            let pending = self.evm_mut().state.take_pending_state();
+            self.evm_mut().state.clear_transaction_state();
+            self.state.set(StateStatus::Cleared);
             pending
         } else {
             PendingState::default()
@@ -283,7 +312,8 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     pub fn output_slice(&self) -> &[u8] {
         let result = self.result();
         if self.output_borrowed && result.output.is_empty() {
-            self.evm.interpreter_pool.last_output()
+            // SAFETY: Projects only to `interpreter_pool`, disjoint from `state`.
+            unsafe { (*self.evm).interpreter_pool.last_output() }
         } else {
             &result.output
         }
@@ -328,7 +358,9 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     #[inline]
     pub fn changes(&self) -> TxStateChanges<'_> {
         if self.has_pending_state() {
-            self.evm.state.transaction_changes()
+            self.ensure_finalized();
+            // SAFETY: `ensure_finalized` set `Present`; `state` is read-only under `&self`.
+            unsafe { (*self.evm).state.transaction_changes() }
         } else {
             TxStateChanges::empty()
         }
@@ -361,7 +393,7 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
         sink: &mut S,
     ) -> Result<TxResult<T>, S::Error> {
         if self.has_pending_state() {
-            self.evm.state.transaction_changes().visit(sink)?;
+            self.changes().visit(sink)?;
             self.commit_pending_state();
         }
         Ok(self.take_result())
@@ -386,7 +418,7 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
         sink: &mut S,
     ) -> Result<TxResult<T>, S::Error> {
         if self.has_pending_state() {
-            self.evm.state.transaction_changes().visit(sink)?;
+            self.changes().visit(sink)?;
             self.clear_pending_state();
         }
         Ok(self.take_result())

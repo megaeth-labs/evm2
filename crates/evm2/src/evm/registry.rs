@@ -298,7 +298,7 @@ impl<T: EvmTypesHost, Output> AnyTxHandler<T, Output> {
     }
 }
 
-trait ErasedTxHandler<T: EvmTypesHost, Output>: Send + Sync {
+pub(crate) trait ErasedTxHandler<T: EvmTypesHost, Output>: Send + Sync {
     fn execute<'host>(
         &self,
         env: Recovered<&T::Tx>,
@@ -436,6 +436,14 @@ impl<T: EvmTypesHost, Output> TxRegistry<T, Output> {
     /// Returns the erased handler registered for `type_id`.
     pub fn try_get_by_type(&self, type_id: u8) -> HandlerResult<AnyTxHandler<T, Output>> {
         self.get_by_type(type_id).ok_or(HandlerError::UnsupportedTransactionType(type_id))
+    }
+
+    #[inline]
+    pub(crate) fn try_get_ref(
+        &self,
+        ty: u8,
+    ) -> HandlerResult<&(dyn ErasedTxHandler<T, Output> + 'static)> {
+        self.handlers.get(&ty).map(Arc::as_ref).ok_or(HandlerError::UnsupportedTransactionType(ty))
     }
 }
 

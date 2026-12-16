@@ -134,7 +134,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             guard.0.execute_system_call(tx)
         };
         match result {
-            Ok(outcome) => self.finish_executed_tx(outcome),
+            Ok(outcome) => self.finish_executed_tx(outcome, false),
             Err(error) => {
                 self.state.clear_transaction_state();
                 Err(error)

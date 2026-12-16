@@ -91,6 +91,7 @@ impl StateSnapshot {
         (s.accounts, s.transient_storage) = (self.accounts, self.transient_storage);
         (s.inner.prewarm_set, s.inner.journal, s.inner.logs) =
             (self.prewarm_set, self.journal, self.logs);
+        s.inner.journal_needs_drop = !s.inner.journal.is_empty();
         s
     }
 }
@@ -173,6 +174,8 @@ pub struct StateInner<'a> {
     db_storage_mru: db::StorageMru,
     /// Revert journal.
     journal: Vec<JournalEntry>,
+    /// Whether any journal entry may own heap state (`Bytecode` or `AccountExtension`).
+    journal_needs_drop: bool,
     /// Logs emitted by the current transaction.
     logs: Vec<Log>,
     /// Pre-warmed set: precompiles, coinbase, and the EIP-2930 access list.
@@ -194,6 +197,18 @@ impl StateInner<'_> {
             self.journal.as_mut_ptr().add(len).write(entry());
             self.journal.set_len(len + 1);
         }
+    }
+
+    #[inline(never)]
+    pub(super) fn push_account_change(&mut self, entry: JournalEntry) {
+        if let JournalEntry::AccountChange { previous: Some(info), .. } = &entry {
+            self.journal_needs_drop |= info.code.is_some();
+            #[cfg(feature = "account-ext")]
+            {
+                self.journal_needs_drop |= !info.extension.is_empty();
+            }
+        }
+        self.journal.push(entry);
     }
 
     /// Reads a slot absent from the overlay.
@@ -239,6 +254,7 @@ impl<'a> State<'a> {
                 database,
                 db_storage_mru: db::MruSlot::new(),
                 journal: Vec::new(),
+                journal_needs_drop: false,
                 logs: Vec::new(),
                 prewarm_set: PrewarmSet::new(),
             },
@@ -584,21 +600,27 @@ impl<'a> State<'a> {
     /// Clears transaction-scoped substate.
     pub fn clear_transaction_state(&mut self) {
         self.account_mru.clear();
-        let Self {
-            accounts,
-            storage_pool,
-            transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, .. },
-            ..
-        } = self;
+        let Self { accounts, storage_pool, transient_storage, inner, .. } = self;
         for account in accounts.values_mut() {
-            storage_pool.clear_overlay(&mut account.storage);
+            if account.storage.slots.capacity() != 0 {
+                storage_pool.clear_overlay(&mut account.storage);
+            }
         }
-        accounts.clear();
-        transient_storage.clear();
-        prewarm_set.clear();
-        journal.clear();
-        logs.clear();
+        if !accounts.is_empty() {
+            accounts.clear();
+        }
+        if !transient_storage.is_empty() {
+            transient_storage.clear();
+        }
+        inner.prewarm_set.clear();
+        if inner.journal_needs_drop {
+            inner.journal.clear();
+            inner.journal_needs_drop = false;
+        } else {
+            // SAFETY: Every live entry in `journal` is drop-free (no `Bytecode` or extension).
+            unsafe { inner.journal.set_len(0) };
+        }
+        inner.logs.clear();
     }
 
     /// Loads an account without skipping cold accesses.
@@ -688,6 +710,7 @@ impl<'a> State<'a> {
     /// only when it is first mutated while absent. This mirrors revm's `AccountHandle`.
     ///
     /// Cold accounts are always loaded. Use [`Self::account_with_skip`] to skip them.
+    #[inline]
     pub fn account(&mut self, address: &Address) -> DbResult<AccountHandle<'_, 'a>> {
         let State { account_mru, accounts, storage_pool, inner, .. } = self;
         Self::account_raw(inner, account_mru, accounts, address)

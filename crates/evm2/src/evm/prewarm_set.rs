@@ -191,6 +191,7 @@ impl PrewarmSet {
     }
 
     /// Returns whether the address is warm-loaded.
+    #[inline]
     pub fn is_warm(&self, address: &Address) -> bool {
         // check if it is a short address
         if let Some(short_address) = short_address(address)
@@ -200,7 +201,8 @@ impl PrewarmSet {
         }
 
         // then the inline list, then the access list
-        self.inline().contains(address) || self.access_list.contains_key(address)
+        self.inline().contains(address)
+            || (!self.access_list.is_empty() && self.access_list.contains_key(address))
     }
 
     /// Returns the occupied part of the inline list.

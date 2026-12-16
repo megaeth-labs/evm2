@@ -1092,14 +1092,23 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     fn finish_executed_tx(
         &mut self,
         mut result: TxResult<T>,
+        defer_finalize: bool,
     ) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
         let output_borrowed = core::mem::take(&mut self.top_level_output_borrowed);
-        if let Err(error) = self.state.finalize_transaction(self.execution_config.version()) {
+        let deferred = defer_finalize
+            && self.inspector.is_none()
+            && self.state.bal_builder().is_none()
+            && self.state.bal().is_none();
+        if !deferred
+            && let Err(error) = self.state.finalize_transaction(self.execution_config.version())
+        {
             self.state.clear_transaction_state();
             return Err(error.into());
         }
-        result.logs = self.state.take_logs();
-        Ok(ExecutedTx::from_result_with_borrowed_output(self, result, true, output_borrowed))
+        if !self.state.logs().is_empty() || !result.logs.is_empty() {
+            result.logs = self.state.take_logs();
+        }
+        Ok(ExecutedTx::from_result_with_borrowed_output(self, result, !deferred, output_borrowed))
     }
 
     #[inline(never)]
@@ -1449,7 +1458,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
     /// parameters between messages through [`Self::gas_params_mut`].
     pub fn transact(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
         let result = self.execute_tx(tx)?;
-        self.finish_executed_tx(result)
+        self.finish_executed_tx(result, false)
     }
 
     /// Dispatches the transaction like [`Self::transact`], borrowing top-level call output
@@ -1472,7 +1481,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         tx: &Recovered<T::Tx>,
     ) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
         let result = self.execute_tx_inner(tx, true)?;
-        self.finish_executed_tx(result)
+        self.finish_executed_tx(result, true)
     }
 
     /// Dispatches the transaction like [`Self::transact`], inspecting it with a borrowed
@@ -1494,7 +1503,7 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         let result = scope.evm.execute_tx(tx);
         scope.completed = true;
         drop(scope);
-        self.finish_executed_tx(result?)
+        self.finish_executed_tx(result?, false)
     }
 
     #[inline]
@@ -1508,7 +1517,9 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         tx: &Recovered<T::Tx>,
         borrow_output: bool,
     ) -> HandlerResult<TxResult<T>> {
-        let handler = self.registry.try_get_by_type(tx.ty())?;
+        // Validate the handler before mutating frame state; `guard` keeps `self.running` set so
+        // `self.registry` cannot be replaced while the borrowed handler executes.
+        let handler = unsafe { trustme::decouple_lt(self.registry.try_get_ref(tx.ty())?) };
         // A transaction dispatched from inside a running one, such as from an inspector hook,
         // starts with its own refund counter and no enclosing frame, and gives both back.
         let nested = self.running;
@@ -1947,7 +1958,9 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
                     message.reservoir,
                 ));
             }
-            self.log_eip7708_transfer(&message.caller, &message.destination, &message.value);
+            if self.feature(EvmFeatures::EIP7708) {
+                self.log_eip7708_transfer(&message.caller, &message.destination, &message.value);
+            }
         }
         if self.contains_precompile(message) {
             return self.execute_call_precompile(checkpoint, message);
@@ -2113,9 +2126,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         let runner = guard
             .evm
             .interpreter_runner
-            .as_ref()
+            .as_deref()
             .filter(|_| guard.evm.runner_supported == Some(true))
-            .cloned();
+            .map(|r| {
+                // SAFETY: `ExecutionGuard` keeps `running` set so runner setters panic.
+                unsafe { trustme::decouple_lt(r) }
+            });
         let stop = if let Some(inspector) = inspector {
             interp_ref.run_inspect(guard.evm, inspector)
         } else if let Some(runner) = runner
@@ -6389,5 +6405,247 @@ mod tests {
 
         let inspector = evm.clear_inspector_as::<CaptureCallEnd>().unwrap();
         assert_eq!(&inspector.seen_output[..], b"inspected payload");
+    }
+
+    #[test]
+    fn nested_call_with_borrowed_interpreter_runner_reenters_cleanly() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        const CALLER: Address = Address::with_last_byte(0xc1);
+        const OUTER: Address = Address::with_last_byte(0xc2);
+        const INNER: Address = Address::with_last_byte(0xc3);
+
+        #[derive(Debug)]
+        struct NestedCallRunner {
+            frames_seen: AtomicUsize,
+            max_depth: AtomicUsize,
+        }
+        impl InterpreterRunner<BaseEvmTypes> for NestedCallRunner {
+            fn run<'frame, 'host>(
+                &self,
+                interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+                host: &mut Evm<'host, BaseEvmTypes>,
+            ) -> Option<InstrStop> {
+                self.frames_seen.fetch_add(1, Ordering::Relaxed);
+                self.max_depth
+                    .fetch_max(usize::from(interpreter.message().depth), Ordering::Relaxed);
+                // Delegate actual execution back to interpreter (exercises nested CALL re-entry
+                // while outer `run_interpreter` holds the borrowed `&dyn InterpreterRunner`).
+                interpreter.run(host).ok()
+            }
+        }
+
+        // INNER: stores 0x42 at memory[0..32] and returns 32 bytes.
+        let inner_code =
+            [op::PUSH1, 0x42, op::PUSH0, op::MSTORE, op::PUSH1, 32, op::PUSH0, op::RETURN];
+        // OUTER: STATICCALL(gas=100_000, addr=INNER, in=0..0, out=0..32), returns 32 bytes.
+        let outer_code = [
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH1,
+            0xc3,
+            op::PUSH3,
+            0x01,
+            0x86,
+            0xa0,
+            op::STATICCALL,
+            op::POP,
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::RETURN,
+        ];
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &CALLER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &OUTER,
+            AccountInfo::default().with_code(legacy_bytecode(outer_code)),
+        );
+        db.insert_account_info(
+            &INNER,
+            AccountInfo::default().with_code(legacy_bytecode(inner_code)),
+        );
+
+        let runner = Arc::new(NestedCallRunner {
+            frames_seen: AtomicUsize::new(0),
+            max_depth: AtomicUsize::new(0),
+        });
+        let mut evm = Evm::<BaseEvmTypes>::new_in_memory(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_shared_interpreter_runner(runner.clone());
+
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 500_000,
+                to: TxKind::Call(OUTER),
+                ..TxLegacy::default()
+            }),
+            CALLER,
+        );
+        let mut exec = evm.transact_borrowed(&tx).unwrap();
+        assert!(exec.result().is_success());
+        assert_eq!(exec.output_slice().len(), 32);
+        assert_eq!(exec.output_slice()[31], 0x42);
+        exec.discard_state();
+        drop(exec);
+
+        assert_eq!(runner.frames_seen.load(Ordering::Relaxed), 2);
+        assert_eq!(runner.max_depth.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn transact_borrowed_lazy_finalization_all_paths_and_discard_isolation() {
+        const CALLER: Address = Address::with_last_byte(0xd1);
+        const CONTRACT: Address = Address::with_last_byte(0xd2);
+        const DEAD: Address = Address::with_last_byte(0xd3);
+
+        // Touches DEAD with zero-value CALL, writes slot 1 = 7, and returns 1 byte (0xab).
+        let code = [
+            op::PUSH1,
+            7,
+            op::PUSH1,
+            1,
+            op::SSTORE,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0,
+            op::PUSH1,
+            0xd3,
+            op::PUSH2,
+            0x27,
+            0x10,
+            op::CALL,
+            op::POP,
+            op::PUSH1,
+            0xab,
+            op::PUSH1,
+            0,
+            op::MSTORE8,
+            op::PUSH1,
+            1,
+            op::PUSH1,
+            0,
+            op::RETURN,
+        ];
+
+        let make_evm = |spec: SpecId, include_dead: bool| {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &CALLER,
+                AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000u128)),
+            );
+            db.insert_account_info(
+                &CONTRACT,
+                AccountInfo::default().with_code(legacy_bytecode(code)),
+            );
+            if include_dead {
+                db.insert_account_info(&DEAD, AccountInfo::empty());
+            }
+            Evm::<BaseEvmTypes>::new_in_memory(
+                spec,
+                BlockEnvExt::default(),
+                ethereum_tx_registry(spec),
+                db,
+                Precompiles::base(spec),
+            )
+        };
+        let make_tx = |nonce| {
+            Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    nonce,
+                    gas_limit: 500_000,
+                    to: TxKind::Call(CONTRACT),
+                    ..TxLegacy::default()
+                }),
+                CALLER,
+            )
+        };
+
+        // 1. Repeated `transact_borrowed` + `discard_state()` keeps DB completely clean.
+        let mut evm = make_evm(SpecId::OSAKA, true);
+        for _ in 0..3 {
+            let mut exec = evm.transact_borrowed(&make_tx(0)).unwrap();
+            assert!(exec.result().is_success());
+            assert_eq!(exec.output_slice(), &[0xab]);
+            exec.discard_state();
+        }
+        assert!(evm.overlay_db().account_info(&DEAD).is_some());
+        assert_eq!(evm.overlay_db().account_info(&CALLER).unwrap().nonce, 0);
+
+        // 2. `output_slice()` held alive across `changes()` / `account_changes()` lazily deletes
+        //    the EIP-161 dead account without aliasing UB.
+        {
+            let exec = evm.transact_borrowed(&make_tx(0)).unwrap();
+            let out = exec.output_slice();
+            let dead_change = exec.account_changes().find(|a| a.address == DEAD).unwrap();
+            assert!(dead_change.current.is_none(), "EIP-161 dead account must be deleted");
+            assert!(exec.changes().account_info(&DEAD).is_none());
+            assert_eq!(out, &[0xab]);
+        }
+        assert!(evm.overlay_db().account_info(&DEAD).is_some(), "Drop discarded without commit");
+
+        // 3. `commit_state()` lazily finalizes and persists EIP-161 dead deletion & slot write.
+        {
+            let mut exec = evm.transact_borrowed(&make_tx(0)).unwrap();
+            exec.commit_state();
+            assert_eq!(exec.output_slice(), &[0xab]);
+        }
+        assert!(evm.overlay_db().account_info(&DEAD).is_none());
+        assert_eq!(
+            evm.state_mut().storage_slot_untracked(&CONTRACT, &U256::from(1)).unwrap(),
+            U256::from(7)
+        );
+
+        // 4. `commit()`, `commit_to()`, `commit_with()`, `discard_with()`, and `detach()` all
+        //    lazily finalize EIP-161 dead account deletion.
+        let mut evm_commit = make_evm(SpecId::OSAKA, true);
+        let res = evm_commit.transact_borrowed(&make_tx(0)).unwrap().commit();
+        assert_eq!(&res.output[..], &[0xab]);
+        assert!(evm_commit.overlay_db().account_info(&DEAD).is_none());
+
+        let mut evm_commit_to = make_evm(SpecId::OSAKA, true);
+        let mut acc = BlockStateAccumulator::default();
+        let _ = evm_commit_to.transact_borrowed(&make_tx(0)).unwrap().commit_to(&mut acc);
+        assert!(evm_commit_to.overlay_db().account_info(&DEAD).is_none());
+
+        let mut evm_discard_with = make_evm(SpecId::OSAKA, true);
+        let mut sink = BlockStateAccumulator::default();
+        let _ = evm_discard_with
+            .transact_borrowed(&make_tx(0))
+            .unwrap()
+            .discard_with(&mut sink)
+            .unwrap();
+        assert!(evm_discard_with.overlay_db().account_info(&DEAD).is_some());
+        assert!(sink.accounts().any(|(addr, info)| addr == DEAD && info.current.is_none()));
+
+        let mut evm_detach = make_evm(SpecId::OSAKA, true);
+        let detached = evm_detach.transact_borrowed(&make_tx(0)).unwrap().detach();
+        assert!(detached.pending_state.changes().account_info(&DEAD).is_none());
+
+        // 5. Pre-EIP-161 (Frontier): lazy finalization materializes touched absent account.
+        let mut evm_frontier = make_evm(SpecId::FRONTIER, false);
+        let exec_f = evm_frontier.transact_borrowed(&make_tx(0)).unwrap();
+        assert!(exec_f.changes().account_info(&DEAD).is_some());
+        let _ = exec_f.commit();
+        assert!(evm_frontier.overlay_db().account_info(&DEAD).is_some());
     }
 }

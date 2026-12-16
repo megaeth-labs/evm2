@@ -132,6 +132,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     }
 
     /// Initializes this interpreter for a new frame, retaining reusable allocations.
+    #[inline]
     fn init(&mut self, message: &'frame Message<T>) {
         let gas_limit = message.gas_limit;
         let is_static = message.is_static();
@@ -500,14 +501,6 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
     #[inline]
     #[doc(hidden)]
     pub fn prepare_run(&mut self, host: &mut T::Host<'host>) {
-        if self.bytecode_ref.is_none() {
-            // SAFETY: The view borrows immutable allocations of the frame's `Bytecode`, which
-            // outlives the interpreter's `'frame` borrow, so moving the interpreter does not
-            // invalidate it. `init` and `clear_frame_refs` clear the view before replacing the
-            // borrow, and accessors tie the returned view to `&self`.
-            let bytecode = unsafe { trustme::decouple_lt(self.bytecode) };
-            self.bytecode_ref = Some(BytecodeRef::new(bytecode));
-        }
         let config = host.execution_config();
         let version = config.version();
         self.memory.set_memory_limit(version.memory_limit);
@@ -516,6 +509,14 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         self.host = Some(NonNull::from(host));
         self.inspector = None;
         self.reload = false;
+    }
+
+    #[inline]
+    fn ensure_bytecode_ref(&mut self) -> BytecodeRef<'frame> {
+        *self.bytecode_ref.get_or_insert_with(|| {
+            // SAFETY: `self.bytecode` outlives `'frame`; cleared before replacing the borrow.
+            BytecodeRef::new(unsafe { trustme::decouple_lt(self.bytecode) })
+        })
     }
 
     /// Runs the host's instruction implementation for the opcode at `pc` on the interpreter
@@ -537,10 +538,10 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         pc: usize,
         stack_len: usize,
     ) -> core::result::Result<usize, InstrStop> {
-        let bytecode = self.bytecode_ref.expect("`prepare_run` must precede external instructions");
+        let host = self.host.expect("`prepare_run` must precede external instructions");
+        let bytecode = self.ensure_bytecode_ref();
         assert!(pc < self.bytecode.original_byte_slice().len(), "pc out of bounds");
         assert!(stack_len <= StackMut::CAPACITY, "stack length out of bounds");
-        let host = self.host.expect("`prepare_run` must precede external instructions");
         // SAFETY: `prepare_run` installed the host, which outlives the run.
         let config = unsafe { host.as_ref() }.execution_config();
         // SAFETY: `pc` is in bounds.
@@ -595,6 +596,7 @@ impl<'frame, 'host, T: EvmTypesHost> Interpreter<'frame, 'host, T> {
         inspector: Option<NonNull<dyn Inspector<T> + 'host>>,
     ) -> Result<InstrStop, ExecutionError> {
         self.prepare_run(host);
+        self.ensure_bytecode_ref();
         self.inspector = inspector;
 
         let stop = if self.error.is_some() {
@@ -973,6 +975,7 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
         Self { frames: Vec::new() }
     }
 
+    #[inline]
     pub(crate) fn pop<'frame, 'host>(
         &mut self,
         message: &'frame Message<T>,
@@ -982,7 +985,7 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
                 frame.init(message);
                 frame
             }
-            None => Box::new(Interpreter::new(message)),
+            None => return Self::alloc_frame(message),
         };
         // SAFETY: Frames stored in the pool have their frame-local references cleared before they
         // are erased to `'static`. Rebinding the lifetime is only used to initialize the next
@@ -990,6 +993,15 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
         unsafe { trustme::decouple_lt_box(frame) }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_frame<'frame, 'host>(
+        message: &'frame Message<T>,
+    ) -> Box<Interpreter<'frame, 'host, T>> {
+        Box::new(Interpreter::new(message))
+    }
+
+    #[inline]
     pub(crate) fn push<'pool, 'frame, 'host>(
         &'pool mut self,
         mut frame: Box<Interpreter<'frame, 'host, T>>,
@@ -1012,13 +1024,20 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
     /// frame's caller reads its output after it returns to the pool, so trimming then is too
     /// early. The next top-level message takes the last frame, so it keeps its buffers, as revm
     /// keeps its shared memory.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn trim(&mut self) {
+        if self.frames.len() > 1 {
+            self.trim_idle();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trim_idle(&mut self) {
         let Some((_, rest)) = self.frames.split_last_mut() else { return };
         for frame in rest {
             frame.memory.clear();
             frame.memory.shrink_to(MAX_IDLE_MEMORY);
-            // Replaced rather than cleared, which would keep the buffer.
             frame.return_data = Bytes::new();
         }
     }
@@ -1081,5 +1100,34 @@ mod bytecode_padding_tests {
         let interp = run(RunConfig::new([op::PUSH1, 3, op::JUMP, op::JUMPDEST]));
         assert_eq!(interp.err, InstrStop::Stop);
         assert!(interp.stack().is_empty());
+    }
+
+    #[test]
+    fn external_instruction_populates_bytecode_ref_for_codesize() {
+        use crate::{
+            bytecode::Bytecode,
+            interpreter::MessageExt,
+            test_utils::{TestHost, TestTypes},
+        };
+
+        let mut host = TestHost::default();
+        let message = MessageExt {
+            code: Bytecode::new_legacy(Bytes::from_static(&[
+                op::CODESIZE,
+                op::PUSH1,
+                0xaa,
+                op::STOP,
+            ])),
+            gas_limit: 100_000,
+            ..MessageExt::default()
+        };
+        let mut interpreter = Interpreter::<TestTypes>::new(&message);
+        interpreter.prepare_run(&mut host);
+        assert!(interpreter.bytecode_ref.is_none());
+        // SAFETY: `stack_len == 0` requires no initialized stack slots.
+        let new_len = unsafe { interpreter.run_external_instruction(0, 0) }.unwrap();
+        assert_eq!(new_len, 1);
+        assert!(interpreter.bytecode_ref.is_some());
+        assert_eq!(interpreter.stack(), [Word::from(4)]);
     }
 }
