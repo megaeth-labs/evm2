@@ -16,6 +16,8 @@ pub(super) struct StoragePool {
 }
 
 impl StoragePool {
+    #[cold]
+    #[inline(never)]
     pub(super) fn take(&mut self) -> U256Map<StorageSlot> {
         match self.maps.pop() {
             Some(map) => {

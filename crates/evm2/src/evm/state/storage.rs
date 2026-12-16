@@ -177,7 +177,7 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
         key: Word,
         skip_cold_load: bool,
     ) -> Result<StorageSlotHandle<'a, 'db>, LoadError> {
-        self.into_slot_inner::<false>(key, skip_cold_load).map(|(slot, _)| slot)
+        self.into_slot_inner(key, skip_cold_load, false).map(|(slot, _, _, _)| slot)
     }
 
     /// Loads a storage slot, marks it warm, and returns whether this access was cold.
@@ -190,48 +190,60 @@ impl<'a, 'db> StorageHandle<'a, 'db> {
         key: Word,
         skip_cold_load: bool,
     ) -> Result<(StorageSlotHandle<'a, 'db>, bool), LoadError> {
-        self.into_slot_inner::<true>(key, skip_cold_load)
+        self.into_slot_inner(key, skip_cold_load, true).map(|(slot, _, _, cold)| (slot, cold))
     }
 
     #[inline(always)]
-    fn into_slot_inner<const WARM: bool>(
+    pub(crate) fn into_slot_inner(
         self,
         key: Word,
         skip_cold_load: bool,
-    ) -> Result<(StorageSlotHandle<'a, 'db>, bool), LoadError> {
+        warm: bool,
+    ) -> Result<(StorageSlotHandle<'a, 'db>, Word, Word, bool), LoadError> {
         let Self { address, storage, discards_storage, inner } = self;
-        let (slot, is_cold) = match storage.slots.entry(key) {
+        match storage.slots.entry(key) {
             hash_map::Entry::Occupied(entry) => {
                 // An already-loaded slot has no cold database read to skip, so the skip only
                 // signals an unaffordable *cold* access. Runtime warmth (`is_warm`, seeded from
                 // the prewarm set on load) decides coldness: a slot warmed earlier this execution
                 // is a cheap warm access and must not be forced out of gas.
                 let slot = entry.into_mut();
-                let is_cold = if WARM || skip_cold_load {
-                    !slot.is_warm && !inner.prewarm_set.is_storage_warm(address, &key)
-                } else {
-                    false
-                };
+                let is_cold = (warm || skip_cold_load)
+                    && !slot.is_warm
+                    && !inner.prewarm_set.is_storage_warm(address, &key);
                 if skip_cold_load && is_cold {
                     return Err(LoadError::ColdLoadSkipped);
                 }
-                (slot, is_cold)
+                let (cur, orig) = (slot.value.current, slot.value.original);
+                if warm && is_cold {
+                    slot.is_warm = true;
+                    inner.push_journal(|| JournalEntry::StorageWarmed { address: *address, key });
+                }
+                Ok((StorageSlotHandle { address, key, slot, inner }, cur, orig, warm && is_cold))
             }
             hash_map::Entry::Vacant(entry) => {
                 let is_warm = inner.prewarm_set.is_storage_warm(address, &key);
                 if skip_cold_load && !is_warm {
                     return Err(LoadError::ColdLoadSkipped);
                 }
-                let value =
+                let v =
                     inner.read_unloaded_slot(address, &key, storage.wiped || discards_storage)?;
-                (entry.insert(StorageSlot::loaded(value, is_warm)), !is_warm)
+                let slot = entry.insert(StorageSlot::loaded(v, is_warm || warm));
+                if warm && !is_warm {
+                    inner.push_journal(|| JournalEntry::StorageWarmed { address: *address, key });
+                }
+                Ok((StorageSlotHandle { address, key, slot, inner }, v, v, warm && !is_warm))
             }
-        };
-        if WARM && is_cold {
-            slot.is_warm = true;
-            inner.push_journal(|| JournalEntry::StorageWarmed { address: *address, key });
         }
-        Ok((StorageSlotHandle { address, key, slot, inner }, is_cold))
+    }
+
+    /// Writes `value` to `key` without consuming the handle, loading the slot if absent.
+    #[inline]
+    pub fn set_slot(&mut self, key: Word, value: Word) -> DbResult<()> {
+        StorageHandle::new(self.address, self.storage, self.discards_storage, self.inner)
+            .into_slot(key)?
+            .set(value);
+        Ok(())
     }
 
     /// Marks all of the account's prior persistent storage as deleted.

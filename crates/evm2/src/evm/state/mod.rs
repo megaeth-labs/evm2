@@ -28,7 +28,7 @@ pub use tracked::Tracked;
 use super::{
     PrewarmSet,
     bal::{Bal, BalContext, BlockAccessIndex},
-    db::{Cache, CacheDB, DbResult, DynDatabase, EmptyDB, boxed_dyn_database},
+    db::{self, Cache, CacheDB, DbResult, DynDatabase, EmptyDB, InMemoryDB, boxed_dyn_database},
 };
 use crate::{
     EvmFeatures, LoadError, Version,
@@ -44,6 +44,7 @@ use alloy_primitives::{
 use core::{
     mem,
     ops::{Deref, DerefMut},
+    ptr::NonNull,
 };
 use derive_where::derive_where;
 
@@ -51,6 +52,8 @@ use derive_where::derive_where;
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct State<'a> {
+    /// Single-entry MRU pointer into `accounts` (declared first so derived `Debug` clears it).
+    account_mru: db::MruSlot<Account>,
     /// Account writes plus touch and warm-access metadata for the current transaction.
     accounts: AddressMap<Account>,
     /// Empty slot-map allocations retained between transactions, under fixed capacity limits.
@@ -79,22 +82,16 @@ pub struct StateSnapshot {
 impl StateSnapshot {
     /// Restores the captured state over a backing database.
     pub fn into_state<'a>(self, db: impl DynDatabase + 'a) -> State<'a> {
-        State {
-            accounts: self.accounts,
-            storage_pool: storage_pool::StoragePool::default(),
-            transient_storage: self.transient_storage,
-            inner: StateInner {
-                database: CacheDB {
-                    cache: self.cache,
-                    db: boxed_dyn_database(db),
-                    bal_context: self.bal_context,
-                    _non_exhaustive: (),
-                },
-                prewarm_set: self.prewarm_set,
-                journal: self.journal,
-                logs: self.logs,
-            },
-        }
+        let mut s = State::from_overlay(CacheDB {
+            cache: self.cache,
+            db: boxed_dyn_database(db),
+            bal_context: self.bal_context,
+            _non_exhaustive: (),
+        });
+        (s.accounts, s.transient_storage) = (self.accounts, self.transient_storage);
+        (s.inner.prewarm_set, s.inner.journal, s.inner.logs) =
+            (self.prewarm_set, self.journal, self.logs);
+        s
     }
 }
 
@@ -110,9 +107,9 @@ impl State<'_> {
     /// Captures all in-memory state without retaining the backing database.
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
-            accounts: self.accounts.clone(),
+            accounts: self.accounts().clone(),
             transient_storage: self.transient_storage.clone(),
-            cache: self.database.cache.clone(),
+            cache: self.overlay_db().cache.clone(),
             bal_context: self.database.bal_context.clone(),
             prewarm_set: self.prewarm_set.clone(),
             journal: self.journal.clone(),
@@ -134,23 +131,13 @@ impl State<'_> {
     /// the base state of a transaction nested in the running one.
     pub fn committed_copy<'a>(&self, db: impl DynDatabase + 'a) -> State<'a> {
         let mut database = CacheDB {
-            cache: self.database.cache.clone(),
+            cache: self.overlay_db().cache.clone(),
             db: boxed_dyn_database(db),
             bal_context: self.database.bal_context.clone(),
             _non_exhaustive: (),
         };
-        database.commit(&self.accounts);
-        State {
-            accounts: AddressMap::default(),
-            storage_pool: storage_pool::StoragePool::default(),
-            transient_storage: StorageKeyMap::default(),
-            inner: StateInner {
-                database,
-                journal: Vec::new(),
-                logs: Vec::new(),
-                prewarm_set: PrewarmSet::new(),
-            },
-        }
+        database.commit(self.accounts());
+        State::from_overlay(database)
     }
 }
 
@@ -181,6 +168,9 @@ pub struct StateInner<'a> {
     /// Database plus accepted transaction-boundary state overlay.
     #[derive_where(skip)]
     database: CacheDB<Box<dyn DynDatabase + 'a>>,
+    /// Single-entry MRU pointer into `database.cache.storage`.
+    #[derive_where(skip)]
+    db_storage_mru: db::StorageMru,
     /// Revert journal.
     journal: Vec<JournalEntry>,
     /// Logs emitted by the current transaction.
@@ -210,7 +200,7 @@ impl StateInner<'_> {
     ///
     /// A slot of a wiped account, or of an account whose creation discarded its old storage, reads
     /// zero without a database read, though a strict BAL must still cover it.
-    #[inline]
+    #[inline(always)]
     fn read_unloaded_slot(
         &mut self,
         address: &Address,
@@ -221,7 +211,8 @@ impl StateInner<'_> {
             self.database.check_bal_storage(address, key)?;
             Ok(Word::ZERO)
         } else {
-            self.database.get_storage(address, key)
+            // SAFETY: `db_storage_mru` is cleared before any direct access to `database.cache.storage`.
+            unsafe { self.database.slot(address, key, &self.db_storage_mru) }
         }
     }
 }
@@ -229,16 +220,24 @@ impl StateInner<'_> {
 impl<'a> State<'a> {
     /// Creates a new state over an initial database.
     pub fn new(initial: impl DynDatabase + 'a) -> Self {
-        Self::new_mono(boxed_dyn_database(initial))
+        Self::from_overlay(CacheDB::new(boxed_dyn_database(initial)))
     }
 
-    pub(crate) fn new_mono(initial: Box<dyn DynDatabase + 'a>) -> Self {
+    /// Creates a new state directly from an [`InMemoryDB`], avoiding a second [`CacheDB`] layer.
+    #[inline]
+    pub fn from_in_memory(initial: InMemoryDB) -> Self {
+        Self::from_overlay(initial.into_boxed_overlay())
+    }
+
+    pub(crate) fn from_overlay(database: CacheDB<Box<dyn DynDatabase + 'a>>) -> Self {
         Self {
+            account_mru: db::MruSlot::new(),
             accounts: AddressMap::default(),
             storage_pool: storage_pool::StoragePool::default(),
             transient_storage: StorageKeyMap::default(),
             inner: StateInner {
-                database: CacheDB::new(initial),
+                database,
+                db_storage_mru: db::MruSlot::new(),
                 journal: Vec::new(),
                 logs: Vec::new(),
                 prewarm_set: PrewarmSet::new(),
@@ -267,7 +266,16 @@ impl<'a> State<'a> {
     /// Replaces the initial database and clears all in-memory state layers.
     #[inline]
     pub fn set_initial(&mut self, initial: impl DynDatabase + 'a) {
+        self.inner.db_storage_mru.clear();
         self.database = CacheDB::new(boxed_dyn_database(initial));
+        self.clear_transaction_state();
+    }
+
+    /// Replaces the accepted overlay directly from an [`InMemoryDB`] and clears transaction state.
+    #[inline]
+    pub fn set_in_memory(&mut self, initial: InMemoryDB) {
+        self.inner.db_storage_mru.clear();
+        self.database = initial.into_boxed_overlay();
         self.clear_transaction_state();
     }
 
@@ -287,18 +295,21 @@ impl<'a> State<'a> {
     /// Returns the accepted-state overlay database.
     #[inline]
     pub fn overlay_db(&self) -> &CacheDB<Box<dyn DynDatabase + 'a>> {
+        self.inner.db_storage_mru.clear();
         &self.inner.database
     }
 
     /// Returns the accepted-state overlay database mutably.
     #[inline]
     pub fn overlay_db_mut(&mut self) -> &mut CacheDB<Box<dyn DynDatabase + 'a>> {
+        self.inner.db_storage_mru.clear();
         &mut self.inner.database
     }
 
     /// Applies borrowed changes to the accepted state overlay.
     #[inline]
     pub fn commit_source<S: StateChangeSource>(&mut self, source: &S) {
+        self.inner.db_storage_mru.clear();
         self.inner.database.commit_source(source);
     }
 
@@ -407,6 +418,12 @@ impl<'a> State<'a> {
         &self.inner.journal
     }
 
+    #[inline(always)]
+    fn accounts(&self) -> &AddressMap<Account> {
+        self.account_mru.clear();
+        &self.accounts
+    }
+
     /// Returns the current value of a storage slot from the transaction overlay, if it has been
     /// loaded or written this transaction.
     ///
@@ -415,7 +432,7 @@ impl<'a> State<'a> {
     /// transaction. Use [`Self::storage_slot_untracked`] to read through to the database.
     #[inline]
     pub fn get_storage(&self, address: &Address, key: &Word) -> Option<Word> {
-        self.accounts.get(address)?.storage.slots.get(key).map(|slot| slot.value.current)
+        self.accounts().get(address)?.storage.slots.get(key).map(|slot| slot.value.current)
     }
 
     /// Returns the accounts in the transaction overlay, each with the keys of its loaded storage
@@ -426,7 +443,7 @@ impl<'a> State<'a> {
     /// builders need. Accounts installed by [`Self::set_pending_state`] are included; entries of
     /// the accepted-state overlay that the transaction did not load are not.
     pub fn loaded_accounts(&self) -> impl Iterator<Item = (&Address, impl Iterator<Item = &Word>)> {
-        self.accounts.iter().map(|(address, account)| (address, account.storage.slots.keys()))
+        self.accounts().iter().map(|(address, account)| (address, account.storage.slots.keys()))
     }
 
     /// Sets the warmth of an already-loaded storage slot without journaling the change.
@@ -438,8 +455,9 @@ impl<'a> State<'a> {
     /// This call adds no journal entry; rolling back an existing storage-warming entry can
     /// still clear the slot's runtime warmth.
     pub fn set_storage_warm(&mut self, address: &Address, key: Word, warm: bool) {
+        self.account_mru.clear();
         if let Some(slot) =
-            self.accounts.get_mut(address).and_then(|account| account.storage.slots.get_mut(&key))
+            self.accounts.get_mut(address).and_then(|a| a.storage.slots.get_mut(&key))
         {
             slot.is_warm = warm;
         }
@@ -454,6 +472,7 @@ impl<'a> State<'a> {
     /// This call adds no journal entry; rolling back an existing account-change entry still
     /// restores the account's recorded runtime warmth.
     pub fn set_account_warm(&mut self, address: &Address, warm: bool) {
+        self.account_mru.clear();
         if let Some(account) = self.accounts.get_mut(address) {
             account.flags.set(AccountFlags::WARM, warm);
         }
@@ -467,6 +486,7 @@ impl<'a> State<'a> {
     /// overlay. Values and the pre-warmed set are unchanged, so pre-warmed addresses and slots
     /// remain effectively warm.
     pub fn cool_loaded(&mut self) {
+        self.account_mru.clear();
         for account in self.accounts.values_mut() {
             account.flags.remove(AccountFlags::WARM);
             for slot in account.storage.slots.values_mut() {
@@ -491,6 +511,7 @@ impl<'a> State<'a> {
     /// slot to read its backing value again, with the original that `SSTORE` gas and refunds
     /// depend on. Like a load, this records no revert entry and keeps the slot's warmth.
     pub fn reload_storage_slot(&mut self, address: &Address, key: &Word) -> DbResult<()> {
+        self.account_mru.clear();
         let Some(account) = self.accounts.get_mut(address) else { return Ok(()) };
         let reads_zero = account.storage.wiped || account.discards_storage();
         let Some(slot) = account.storage.slots.get_mut(key) else { return Ok(()) };
@@ -562,11 +583,12 @@ impl<'a> State<'a> {
 
     /// Clears transaction-scoped substate.
     pub fn clear_transaction_state(&mut self) {
+        self.account_mru.clear();
         let Self {
             accounts,
             storage_pool,
             transient_storage,
-            inner: StateInner { prewarm_set, journal, logs, database: _ },
+            inner: StateInner { prewarm_set, journal, logs, .. },
             ..
         } = self;
         for account in accounts.values_mut() {
@@ -583,10 +605,11 @@ impl<'a> State<'a> {
     #[inline(always)]
     fn account_raw<'h>(
         inner: &mut StateInner<'a>,
+        mru: &db::MruSlot<Account>,
         accounts: &'h mut AddressMap<Account>,
         address: &Address,
     ) -> DbResult<&'h mut Account> {
-        Self::account_raw_with_skip(inner, accounts, address, false).map_err(|error| match error {
+        Self::account_raw_with_skip(inner, mru, accounts, address, false).map_err(|e| match e {
             LoadError::Database(error) => error,
             LoadError::ColdLoadSkipped => unreachable!("cold-load skipping is disabled"),
         })
@@ -607,40 +630,53 @@ impl<'a> State<'a> {
     #[inline(always)]
     fn account_raw_with_skip<'h>(
         inner: &mut StateInner<'a>,
+        mru: &db::MruSlot<Account>,
+        accounts: &'h mut AddressMap<Account>,
+        addr: &Address,
+        skip_cold: bool,
+    ) -> Result<&'h mut Account, LoadError> {
+        let a = match mru.get(addr) {
+            // SAFETY: `mru` is cleared before any direct access or mutation of `accounts`.
+            Some(ptr) => unsafe { &mut *ptr.as_ptr() },
+            None => Self::account_raw_miss(inner, mru, accounts, addr, skip_cold)?,
+        };
+        if skip_cold && !a.flags.contains(AccountFlags::WARM) && inner.prewarm_set.is_cold(addr) {
+            return Err(LoadError::ColdLoadSkipped);
+        }
+        Ok(a)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn account_raw_miss<'h>(
+        inner: &mut StateInner<'a>,
+        mru: &db::MruSlot<Account>,
         accounts: &'h mut AddressMap<Account>,
         address: &Address,
         skip_cold: bool,
     ) -> Result<&'h mut Account, LoadError> {
-        match accounts.entry(*address) {
-            hash_map::Entry::Occupied(entry) => {
-                // An already-loaded account has no cold database read to skip, so the skip only
-                // signals an unaffordable *cold* access. Runtime warmth (`AccountFlags::WARM`,
-                // seeded from the prewarm set on load) decides coldness: an account warmed earlier
-                // this execution is a cheap warm access and must not be forced out of gas.
-                let account = entry.into_mut();
-                if skip_cold
-                    && !account.flags.contains(AccountFlags::WARM)
-                    && inner.prewarm_set.is_cold(address)
-                {
-                    return Err(LoadError::ColdLoadSkipped);
-                }
-                Ok(account)
-            }
-            hash_map::Entry::Vacant(entry) => {
-                let is_warm = inner.prewarm_set.is_warm(address);
-                if skip_cold && !is_warm {
+        mru.clear();
+        let acct = match accounts.entry(*address) {
+            hash_map::Entry::Occupied(e) => e.into_mut(),
+            hash_map::Entry::Vacant(e) => {
+                let warm = inner.prewarm_set.is_warm(address);
+                if skip_cold && !warm {
                     return Err(LoadError::ColdLoadSkipped);
                 }
                 let original = inner.database.get_account(address)?;
-                let present = original.clone();
-                Ok(entry.insert(Account {
+                let flags = if warm { AccountFlags::WARM } else { AccountFlags::empty() };
+                e.insert(Account {
+                    present: original.clone(),
                     original,
-                    present,
-                    flags: if is_warm { AccountFlags::WARM } else { AccountFlags::empty() },
+                    flags,
                     ..Account::default()
-                }))
+                })
             }
-        }
+        };
+        let ptr = NonNull::from(acct);
+        mru.set(*address, ptr);
+        // SAFETY: Deriving `&mut` from `ptr` preserves its Stacked Borrows provenance.
+        Ok(unsafe { &mut *ptr.as_ptr() })
     }
 
     /// Loads `address` into the transaction overlay and returns a journaled mutation handle.
@@ -653,8 +689,8 @@ impl<'a> State<'a> {
     ///
     /// Cold accounts are always loaded. Use [`Self::account_with_skip`] to skip them.
     pub fn account(&mut self, address: &Address) -> DbResult<AccountHandle<'_, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw(inner, accounts, address)
+        let State { account_mru, accounts, storage_pool, inner, .. } = self;
+        Self::account_raw(inner, account_mru, accounts, address)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
@@ -668,8 +704,8 @@ impl<'a> State<'a> {
         address: &Address,
         skip_cold_load: bool,
     ) -> Result<AccountHandle<'_, 'a>, LoadError> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        Self::account_raw_with_skip(inner, accounts, address, skip_cold_load)
+        let State { account_mru, accounts, storage_pool, inner, .. } = self;
+        Self::account_raw_with_skip(inner, account_mru, accounts, address, skip_cold_load)
             .map(|tracked| AccountHandle::new(*address, tracked, inner, storage_pool))
     }
 
@@ -679,8 +715,8 @@ impl<'a> State<'a> {
     /// loading or warming a slot records the same journal entries as [`AccountHandle::storage`].
     #[inline(always)]
     pub fn storage<'s>(&'s mut self, address: &'s Address) -> DbResult<StorageHandle<'s, 'a>> {
-        let State { accounts, storage_pool, inner, .. } = self;
-        let account = Self::account_raw(inner, accounts, address)?;
+        let State { account_mru, accounts, storage_pool, inner, .. } = self;
+        let account = Self::account_raw(inner, account_mru, accounts, address)?;
         if account.storage.slots.capacity() == 0 {
             account.storage.slots = storage_pool.take();
         }
@@ -699,6 +735,34 @@ impl<'a> State<'a> {
         self.storage(address)?.into_slot(key)
     }
 
+    /// Loads a storage slot and returns `(current, original, is_cold)`.
+    #[inline(always)]
+    pub fn sload_with_original(
+        &mut self,
+        addr: &Address,
+        key: &Word,
+        skip_cold: bool,
+        warm: bool,
+    ) -> Result<(Word, Word, bool), LoadError> {
+        let (_, cur, orig, cold) = self.storage(addr)?.into_slot_inner(*key, skip_cold, warm)?;
+        Ok((cur, orig, cold))
+    }
+
+    /// Applies a batch of `(key, value)` persistent storage writes for a single account.
+    #[inline]
+    pub fn flush_storage_batch(
+        &mut self,
+        addr: &Address,
+        entries: &[(Word, Word)],
+    ) -> DbResult<()> {
+        if !entries.is_empty() {
+            self.inner.journal.reserve(entries.len());
+            let mut s = self.storage(addr)?;
+            entries.iter().try_for_each(|&(k, v)| s.set_slot(k, v))?;
+        }
+        Ok(())
+    }
+
     /// Returns account info from the overlay or the backing database.
     ///
     /// This is a non-loading peek: it returns the overlay account when one has been loaded this
@@ -706,7 +770,7 @@ impl<'a> State<'a> {
     /// the overlay. Use [`Self::account`] when the account should be loaded and preserved.
     #[inline(never)]
     pub fn account_info_untracked(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
-        if let Some(entry) = self.accounts.get(address) {
+        if let Some(entry) = self.accounts().get(address) {
             return Ok(entry.present.clone());
         }
         self.database.get_account(address)
@@ -722,7 +786,7 @@ impl<'a> State<'a> {
     /// [`Self::storage`] when the slot should be loaded and preserved.
     #[inline(never)]
     pub fn storage_slot_untracked(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        let account = self.accounts.get(address);
+        let account = self.accounts().get(address);
         if let Some(slot) = account.and_then(|account| account.storage.slots.get(key)) {
             return Ok(slot.value.current);
         }
@@ -889,6 +953,7 @@ impl<'a> State<'a> {
     /// Reverts state changes after the checkpoint.
     #[inline(never)]
     pub fn rollback(&mut self, checkpoint: StateCheckpoint, features: EvmFeatures) {
+        self.account_mru.clear();
         // Restoring an older snapshot can leave active cursors past the current lengths. Preserve
         // shorter prefixes and revert only entries beyond each cursor.
         self.logs.truncate(checkpoint.logs_len());
@@ -935,7 +1000,8 @@ impl<'a> State<'a> {
     fn materialize_empty_account_for_finalization(&mut self, address: &Address) -> DbResult<()> {
         // `account_raw` loads the backing-database account into `original`,
         // so its existence is read from the same source rather than via a separate database read.
-        let entry = Self::account_raw(&mut self.inner, &mut self.accounts, address)?;
+        let entry =
+            Self::account_raw(&mut self.inner, &self.account_mru, &mut self.accounts, address)?;
         if entry.original.is_none() && entry.present.is_none() {
             // Finalization runs after the last revertible scope, so this is not journaled: the
             // entry would never be replayed before `clear_transaction_state` clears it.
@@ -966,7 +1032,7 @@ impl<'a> State<'a> {
         let eip161 = version.feature(EvmFeatures::EIP161);
         let mut destroyed = Vec::new();
         let mut finalize = Vec::new();
-        for (&address, entry) in &self.accounts {
+        for (&address, entry) in self.accounts() {
             if entry.flags.contains(AccountFlags::DESTROYED) {
                 destroyed.push(address);
             } else if entry.flags.contains(AccountFlags::TOUCHED)
@@ -994,7 +1060,7 @@ impl<'a> State<'a> {
             // A created survivor that discarded its old storage keeps it unloaded, and later
             // transactions read it as zero. One that did not discard has no such reads, so its
             // storage is wiped.
-            let zero_loaded_only = survives && self.accounts[address].discards_storage();
+            let zero_loaded_only = survives && self.accounts()[address].discards_storage();
             let mut storage = self.storage(address)?;
             if zero_loaded_only { storage.zero_loaded() } else { storage.wipe() }
         }
@@ -1012,8 +1078,8 @@ impl<'a> State<'a> {
 
     /// Returns a borrowed view of the transaction layer's changes, without detaching it.
     #[inline]
-    pub(crate) const fn transaction_changes(&self) -> TxStateChanges<'_> {
-        TxStateChanges::new(&self.accounts)
+    pub(crate) fn transaction_changes(&self) -> TxStateChanges<'_> {
+        TxStateChanges::new(self.accounts())
     }
 
     /// Detaches the transaction overlay into an owned [`PendingState`].
@@ -1021,6 +1087,7 @@ impl<'a> State<'a> {
     /// The remaining transaction scratch (journal, logs, warm sets, transient storage) is left for
     /// [`Self::clear_transaction_state`].
     pub(crate) fn take_pending_state(&mut self) -> PendingState {
+        self.account_mru.clear();
         PendingState { accounts: mem::take(&mut self.accounts) }
     }
 
@@ -1034,6 +1101,7 @@ impl<'a> State<'a> {
     /// transaction. Other transaction scratch (journal, logs, warm sets, transient storage) is not
     /// affected.
     pub fn set_pending_state(&mut self, pending: PendingState) {
+        self.account_mru.clear();
         for account in self.accounts.values_mut() {
             self.storage_pool.clear_overlay(&mut account.storage);
         }
@@ -1046,6 +1114,8 @@ impl<'a> State<'a> {
     /// transaction account/storage layers. It does not take logs or write to the wrapped backing
     /// database.
     pub fn commit_transaction(&mut self) {
+        self.account_mru.clear();
+        self.inner.db_storage_mru.clear();
         // The transaction overlay is folded into the accepted-overlay database directly, without
         // detaching it.
         self.inner.database.commit(&self.accounts);
@@ -1812,5 +1882,292 @@ mod tests {
         assert_eq!((slot.original(), slot.current()), (Word::from(6), Word::from(6)));
         assert!(!state.accounts[&address].storage.slots.contains_key(&unloaded));
         assert!(!state.take_pending_state().is_changed());
+    }
+
+    #[test]
+    fn in_memory_single_layer_overlay_and_evm_constructors() {
+        use crate::{
+            BaseEvmConfigSelector, BaseEvmTypes, Evm, ExecutionConfig, SpecId,
+            evm::{BlockEnv, TxRegistry},
+            precompile::NoPrecompiles,
+        };
+
+        let addr = Address::with_last_byte(0x44);
+        let key = Word::from(7);
+        let val = Word::from(0xdead_beefu64);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&addr, AccountInfo::default().with_nonce(9));
+        db.insert_account_storage(&addr, &key, &val);
+
+        let mut state = State::from_in_memory(db.clone());
+        assert_eq!(state.overlay_db().cache.storage[&addr].slots[&key], val);
+        assert_eq!(state.sload_with_original(&addr, &key, false, true).unwrap(), (val, val, true));
+
+        let mut db2 = InMemoryDB::default();
+        db2.insert_account_storage(&addr, &key, &Word::from(42));
+        state.set_in_memory(db2.clone());
+        assert_eq!(
+            state.sload_with_original(&addr, &key, false, true).unwrap(),
+            (Word::from(42), Word::from(42), true)
+        );
+
+        let mut evm = Evm::<BaseEvmTypes>::new_in_memory(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::default(),
+            db.clone(),
+            NoPrecompiles::default(),
+        );
+        assert_eq!(
+            evm.state_mut().sload_with_original(&addr, &key, false, true).unwrap(),
+            (val, val, true)
+        );
+        evm.set_in_memory_db(db2);
+        assert_eq!(
+            evm.state_mut().sload_with_original(&addr, &key, false, true).unwrap(),
+            (Word::from(42), Word::from(42), true)
+        );
+
+        let mut evm_cfg = Evm::<BaseEvmTypes>::new_with_execution_config_in_memory(
+            ExecutionConfig::for_base_spec::<BaseEvmConfigSelector>(SpecId::OSAKA),
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::default(),
+            db,
+            NoPrecompiles::default(),
+        );
+        assert_eq!(
+            evm_cfg.state_mut().sload_with_original(&addr, &key, false, true).unwrap(),
+            (val, val, true)
+        );
+    }
+
+    #[test]
+    fn mru_invalidation_on_rehash_rollback_clear_debug_and_overlay_mut() {
+        use crate::precompiles::u64_to_address;
+
+        let addr0 = u64_to_address(1);
+        let key0 = Word::from(1);
+        let mut db = InMemoryDB::default();
+        db.insert_account_storage(&addr0, &key0, &Word::from(111));
+        db.insert_account_storage(&addr0, &Word::from(2), &Word::from(222));
+
+        let mut state = State::from_in_memory(db);
+        // Populate both `account_mru` and `db_storage_mru` for `addr0`.
+        assert_eq!(
+            state.sload_with_original(&addr0, &key0, false, true).unwrap(),
+            (Word::from(111), Word::from(111), true)
+        );
+        // Force `accounts` HashMap rehash across 128 distinct accounts.
+        for i in 2..=129 {
+            let a = u64_to_address(i);
+            state.account(&a).unwrap().set_nonce(i);
+        }
+        assert_eq!(
+            state.sload_with_original(&addr0, &Word::from(2), false, true).unwrap(),
+            (Word::from(222), Word::from(222), true)
+        );
+        // Derived `Debug` must clear `account_mru` before borrowing `accounts`.
+        let _ = alloc::format!("{state:?}");
+        assert_eq!(
+            state.sload_with_original(&addr0, &key0, false, true).unwrap(),
+            (Word::from(111), Word::from(111), false)
+        );
+
+        // Mutate, rollback, clear, commit, and externally mutate `overlay_db_mut().cache.storage`.
+        let cp = state.checkpoint();
+        state.flush_storage_batch(&addr0, &[(key0, Word::from(999))]).unwrap();
+        assert_eq!(
+            state.sload_with_original(&addr0, &key0, false, true).unwrap(),
+            (Word::from(999), Word::from(111), false)
+        );
+        state.rollback(cp, Version::base(crate::SpecId::OSAKA).features);
+        assert_eq!(
+            state.sload_with_original(&addr0, &key0, false, true).unwrap(),
+            (Word::from(111), Word::from(111), false)
+        );
+
+        state.clear_transaction_state();
+        // Force rehash + value update inside `overlay_db_mut().cache.storage` directly.
+        {
+            let storage = &mut state.overlay_db_mut().cache.storage;
+            for i in 2..=129 {
+                storage.entry(u64_to_address(i)).or_default().slots.insert(key0, Word::from(i));
+            }
+            storage.entry(addr0).or_default().slots.insert(key0, Word::from(777));
+        }
+        assert_eq!(
+            state.sload_with_original(&addr0, &key0, false, true).unwrap(),
+            (Word::from(777), Word::from(777), true)
+        );
+    }
+
+    #[test]
+    fn cache_db_wiped_then_committed_and_real_non_empty_backing_db() {
+        use core::{
+            convert::Infallible,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingDb {
+            storage: alloy_primitives::map::HashMap<(Address, Word), Word>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl crate::evm::Database for CountingDb {
+            type Error = Infallible;
+            fn get_account(&mut self, _: &Address) -> Result<Option<AccountInfo>, Infallible> {
+                Ok(Some(AccountInfo::default().with_nonce(1)))
+            }
+            fn get_code_by_hash(
+                &mut self,
+                _: &alloy_primitives::B256,
+            ) -> Result<Bytecode, Infallible> {
+                Ok(Bytecode::default())
+            }
+            fn get_storage(&mut self, addr: &Address, key: &Word) -> Result<Word, Infallible> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.storage.get(&(*addr, *key)).copied().unwrap_or(Word::ZERO))
+            }
+            fn get_block_hash(&mut self, _: &Word) -> Result<alloy_primitives::B256, Infallible> {
+                Ok(alloy_primitives::B256::ZERO)
+            }
+        }
+
+        let addr = Address::with_last_byte(0x55);
+        let k1 = Word::from(1);
+        let k2 = Word::from(2);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut backing = CountingDb {
+            storage: alloy_primitives::map::HashMap::default(),
+            reads: Arc::clone(&reads),
+        };
+        backing.storage.insert((addr, k1), Word::from(10));
+        backing.storage.insert((addr, k2), Word::from(20));
+
+        let mut state = State::new(crate::evm::Db::new(backing));
+        // Cold first-tx reads hit backing DB once per slot and populate `CacheDB` + MRU.
+        assert_eq!(
+            state.sload_with_original(&addr, &k1, false, true).unwrap(),
+            (Word::from(10), Word::from(10), true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k2, false, true).unwrap(),
+            (Word::from(20), Word::from(20), true)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        // Second tx after `clear_transaction_state` must hit `CacheDB` MRU with 0 new backing reads.
+        state.clear_transaction_state();
+        assert_eq!(
+            state.sload_with_original(&addr, &k1, false, true).unwrap(),
+            (Word::from(10), Word::from(10), true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k2, false, true).unwrap(),
+            (Word::from(20), Word::from(20), true)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        // Wiped account with a post-wipe committed slot: committed slot wins, unloaded returns 0
+        // without hitting the backing DB.
+        state.overlay_db_mut().cache.storage.entry(addr).or_default().wipe();
+        state
+            .overlay_db_mut()
+            .cache
+            .storage
+            .entry(addr)
+            .or_default()
+            .slots
+            .insert(k1, Word::from(88));
+        state.clear_transaction_state();
+        assert_eq!(
+            state.sload_with_original(&addr, &k1, false, true).unwrap(),
+            (Word::from(88), Word::from(88), true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k2, false, true).unwrap(),
+            (Word::ZERO, Word::ZERO, true)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        // Re-reading k1 in a fresh tx after wiped k2 lookup still sees 88 via MRU.
+        state.clear_transaction_state();
+        assert_eq!(
+            state.sload_with_original(&addr, &k1, false, true).unwrap(),
+            (Word::from(88), Word::from(88), true)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sload_with_original_and_flush_storage_batch_semantics() {
+        let addr = Address::with_last_byte(0x66);
+        let k_loaded = Word::from(1);
+        let k_unloaded = Word::from(2);
+        let k_absent = Word::from(3);
+        let k_noop = Word::from(4);
+        let mut db = InMemoryDB::default();
+        db.insert_account_storage(&addr, &k_loaded, &Word::from(10));
+        db.insert_account_storage(&addr, &k_unloaded, &Word::from(20));
+        db.insert_account_storage(&addr, &k_noop, &Word::from(40));
+
+        let mut state = State::from_in_memory(db);
+        // Skip cold leaves slot unloaded.
+        assert!(matches!(
+            state.sload_with_original(&addr, &k_loaded, true, true),
+            Err(LoadError::ColdLoadSkipped)
+        ));
+        assert!(state.get_storage(&addr, &k_loaded).is_none());
+
+        // Pre-Berlin `warm = false` loads without warming or pushing a journal entry.
+        let j0 = state.journal().len();
+        assert_eq!(
+            state.sload_with_original(&addr, &k_loaded, false, false).unwrap(),
+            (Word::from(10), Word::from(10), false)
+        );
+        assert_eq!(state.journal().len(), j0);
+
+        // EIP-2929 `warm = true` sees the slot as still cold, warms it, then sees warm.
+        assert_eq!(
+            state.sload_with_original(&addr, &k_loaded, false, true).unwrap(),
+            (Word::from(10), Word::from(10), true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k_loaded, false, true).unwrap(),
+            (Word::from(10), Word::from(10), false)
+        );
+
+        let cp = state.checkpoint();
+        state
+            .flush_storage_batch(
+                &addr,
+                &[
+                    (k_loaded, Word::from(11)),
+                    (k_unloaded, Word::from(21)),
+                    (k_absent, Word::from(31)),
+                    (k_noop, Word::from(40)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            state.sload_with_original(&addr, &k_loaded, false, true).unwrap(),
+            (Word::from(11), Word::from(10), false)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k_unloaded, false, true).unwrap(),
+            (Word::from(21), Word::from(20), true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k_absent, false, true).unwrap(),
+            (Word::from(31), Word::ZERO, true)
+        );
+        assert_eq!(
+            state.sload_with_original(&addr, &k_noop, false, true).unwrap(),
+            (Word::from(40), Word::from(40), true)
+        );
+
+        state.rollback(cp, Version::base(crate::SpecId::OSAKA).features);
+        assert_eq!(state.get_storage(&addr, &k_loaded), Some(Word::from(10)));
+        assert_eq!(state.get_storage(&addr, &k_unloaded), Some(Word::from(20)));
+        assert_eq!(state.get_storage(&addr, &k_absent), Some(Word::ZERO));
+        assert_eq!(state.get_storage(&addr, &k_noop), Some(Word::from(40)));
     }
 }

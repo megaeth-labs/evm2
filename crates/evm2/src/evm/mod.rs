@@ -366,6 +366,41 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         )
     }
 
+    /// Creates an EVM directly from an [`InMemoryDB`], avoiding a second [`CacheDB`] wrapper layer.
+    #[inline]
+    pub fn new_in_memory(
+        spec_id: T::SpecId,
+        block: BlockEnv<T>,
+        registry: TxRegistry<T, TxResult<T>>,
+        database: InMemoryDB,
+        precompiles: impl PrecompileProvider<T> + 'a,
+    ) -> Self
+    where
+        T::EvmExt: Default,
+    {
+        let mut evm = Self::new(spec_id, block, registry, EmptyDB::default(), precompiles);
+        evm.set_in_memory_db(database);
+        evm
+    }
+
+    /// Creates an EVM with an explicit [`ExecutionConfig`] directly from an [`InMemoryDB`].
+    #[inline]
+    pub fn new_with_execution_config_in_memory(
+        cfg: ExecutionConfig<T>,
+        spec: T::SpecId,
+        block: BlockEnv<T>,
+        reg: TxRegistry<T, TxResult<T>>,
+        db: InMemoryDB,
+        pre: impl PrecompileProvider<T> + 'a,
+    ) -> Self
+    where
+        T::EvmExt: Default,
+    {
+        let mut e = Self::new_with_execution_config(cfg, spec, block, reg, EmptyDB::default(), pre);
+        e.set_in_memory_db(db);
+        e
+    }
+
     #[inline]
     fn new_mono(
         execution_config: ExecutionConfig<T>,
@@ -388,7 +423,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             block,
             tx_env: TxEnv::<T>::default(),
             registry,
-            state: State::new_mono(database),
+            state: State::from_overlay(CacheDB::new(database)),
             ext,
             precompiles,
             interpreter_pool: InterpreterPool::new(),
@@ -729,6 +764,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     pub fn set_database(&mut self, database: impl DynDatabase + 'a) {
         self.state.set_initial(database);
+    }
+
+    /// Replaces the accepted overlay directly from an [`InMemoryDB`] and clears transaction state.
+    #[inline]
+    pub fn set_in_memory_db(&mut self, database: InMemoryDB) {
+        self.state.set_in_memory(database);
     }
 
     #[cfg(feature = "async")]
@@ -2222,22 +2263,13 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         skip_cold_load: bool,
     ) -> Result<SLoad, HostError> {
         let eip2929 = self.feature(EvmFeatures::EIP2929);
-        let storage = self.state.storage(address)?;
-        let loaded = if eip2929 {
-            storage.into_slot_with_skip_and_warm(*key, skip_cold_load)
-        } else {
-            storage.into_slot_with_skip(*key, skip_cold_load).map(|slot| (slot, false))
-        };
-        let (slot, is_cold) = match loaded {
-            Ok(loaded) => loaded,
-            // SLOAD's out-of-gas is the cold-access charge itself, so the slot was never accessed
-            // and is not recorded in the block access list (unlike SSTORE, which first pays the
-            // warm-read cost, accessing the slot, before the cold/dynamic charge can run out).
-            Err(LoadError::ColdLoadSkipped) => return Err(InstrStop::OutOfGas.into()),
-            Err(code) => return Err(code.into()),
-        };
-        let value = slot.current();
-        Ok(SLoad { value, is_cold, _non_exhaustive: () })
+        // SLOAD's out-of-gas is the cold-access charge itself, so the slot was never accessed
+        // and is not recorded in the block access list.
+        match self.state.sload_with_original(address, key, skip_cold_load, eip2929) {
+            Ok((value, _, is_cold)) => Ok(SLoad { value, is_cold, _non_exhaustive: () }),
+            Err(LoadError::ColdLoadSkipped) => Err(InstrStop::OutOfGas.into()),
+            Err(code) => Err(code.into()),
+        }
     }
 
     fn sstore(

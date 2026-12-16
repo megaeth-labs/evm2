@@ -9,6 +9,7 @@ use core::{error::Error, mem::ManuallyDrop, ptr};
 
 mod cache;
 pub use cache::{AccountStorageCache, Cache, CacheDB, InMemoryDB};
+pub(crate) use cache::{MruSlot, StorageMru};
 
 /// Result of a database operation.
 pub type DbResult<T> = Result<T, DatabaseError>;

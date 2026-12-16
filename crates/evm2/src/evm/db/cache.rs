@@ -1,6 +1,6 @@
 //! In-memory cache database.
 
-use super::{DbResult, DynDatabase, EmptyDB};
+use super::{DbResult, DynDatabase, EmptyDB, boxed_dyn_database};
 use crate::{
     DatabaseError,
     bytecode::Bytecode,
@@ -13,11 +13,50 @@ use crate::{
     },
     interpreter::Word,
 };
+use alloc::boxed::Box;
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY,
     map::{AddressMap, B256Map, U256Map, hash_map::Entry},
 };
-use core::convert::Infallible;
+use core::{cell::Cell, convert::Infallible, ptr::NonNull};
+
+/// Single-entry MRU pointer cache keyed by [`Address`].
+pub(crate) struct MruSlot<T>(Cell<Option<NonNull<T>>>, Cell<Address>);
+pub(crate) type StorageMru = MruSlot<AccountStorageCache>;
+
+impl<T> MruSlot<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Cell::new(None), Cell::new(Address::ZERO))
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&self) {
+        self.0.set(None);
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, addr: &Address) -> Option<NonNull<T>> {
+        let ptr = self.0.get()?;
+        // SAFETY: `Cell::as_ptr` is valid for reads and `MruSlot` is `!Sync`.
+        (unsafe { &*self.1.as_ptr() } == addr).then_some(ptr)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&self, addr: Address, ptr: NonNull<T>) {
+        self.1.set(addr);
+        self.0.set(Some(ptr));
+    }
+}
+
+// SAFETY: `MruSlot` points into heap-allocated map entries owned by the same `State` (`!Sync`).
+unsafe impl<T: Send> Send for MruSlot<T> {}
+
+impl<T> core::fmt::Debug for MruSlot<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.clear();
+        f.write_str("..")
+    }
+}
 
 /// A database implementation that stores initial state in memory.
 pub type InMemoryDB = CacheDB<EmptyDB>;
@@ -121,6 +160,15 @@ impl Default for InMemoryDB {
     #[inline]
     fn default() -> Self {
         Self::new(EmptyDB::default())
+    }
+}
+
+impl InMemoryDB {
+    /// Converts this in-memory database into an accepted-overlay [`CacheDB`] without double wrapping.
+    #[inline]
+    pub fn into_boxed_overlay<'a>(self) -> CacheDB<Box<dyn DynDatabase + 'a>> {
+        let Self { cache, db, bal_context, _non_exhaustive } = self;
+        CacheDB { cache, db: boxed_dyn_database(db), bal_context, _non_exhaustive }
     }
 }
 
@@ -263,6 +311,49 @@ impl<ExtDB> CacheDB<ExtDB> {
     }
 }
 
+impl<ExtDB: DynDatabase> CacheDB<ExtDB> {
+    /// Reads a storage slot via a caller-owned MRU pointer into `self.cache.storage`.
+    /// # Safety: `m` must point to a live `self.cache.storage` entry with no intervening access.
+    #[inline(always)]
+    pub(crate) unsafe fn slot(&mut self, a: &Address, k: &Word, m: &StorageMru) -> DbResult<Word> {
+        if self.bal_context.bal().is_none()
+            && let Some(ptr) = m.get(a)
+            && let Some(&v) = unsafe { &*ptr.as_ptr() }.slots.get(k)
+        {
+            return Ok(v);
+        }
+        let mut v = Word::ZERO;
+        self.slot_slow(a, k, m, &mut v)?;
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_slow(&mut self, a: &Address, k: &Word, m: &StorageMru, out: &mut Word) -> DbResult<()> {
+        m.clear();
+        let bal = self.bal_context.bal_storage(a, k);
+        if let Some(v) = bal.map_err(|e| DatabaseError::new(e, false))? {
+            *out = v;
+            return Ok(());
+        }
+        let Cache { storage, accounts, .. } = &mut self.cache;
+        let absent = accounts.get(a).is_some_and(Option::is_none);
+        if let Some(s) = storage.get(a)
+            && let Some(v) = s.slots.get(k).copied().or((s.wiped || absent).then_some(Word::ZERO))
+        {
+            m.set(*a, NonNull::from(s));
+            *out = v;
+        } else if !absent {
+            let v = self.db.get_storage(a, k)?;
+            let s = storage.entry(*a).or_default();
+            s.slots.insert(*k, v);
+            m.set(*a, NonNull::from(&*s));
+            *out = v;
+        }
+        Ok(())
+    }
+}
+
 /// Applies streamed changes to the cache and forwards every callback to [`BalContext`]'s own sink
 /// impl, so a visited source folds into the BAL builder exactly like [`CacheDB::commit_pending`]
 /// when construction is enabled.
@@ -381,44 +472,9 @@ impl<ExtDB: DynDatabase> DynDatabase for CacheDB<ExtDB> {
 
     #[inline]
     fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        // Serve the slot from the attached read BAL when it covers a write strictly before the
-        // current index; otherwise fall through to the cache/database.
-        match self.bal_context.bal_storage(address, key) {
-            Ok(Some(value)) => return Ok(value),
-            Ok(None) => {}
-            Err(err) => return Err(DatabaseError::new(err, false)),
-        }
-
-        // A cached slot can be a locally committed write even when the backing account is absent.
-        // Only use account absence to suppress uncached backing-storage reads.
-        match self.cache.storage.entry(*address) {
-            Entry::Occupied(mut entry) => {
-                let storage = entry.get_mut();
-                match storage.slots.entry(*key) {
-                    Entry::Occupied(slot) => Ok(*slot.get()),
-                    Entry::Vacant(slot) => {
-                        if storage.wiped {
-                            return Ok(Word::ZERO);
-                        }
-                        if self.cache.accounts.get(address).is_some_and(Option::is_none) {
-                            return Ok(Word::ZERO);
-                        }
-                        let value = self.db.get_storage(address, key)?;
-                        Ok(*slot.insert(value))
-                    }
-                }
-            }
-            Entry::Vacant(entry) => {
-                if self.cache.accounts.get(address).is_some_and(Option::is_none) {
-                    return Ok(Word::ZERO);
-                }
-                let value = self.db.get_storage(address, key)?;
-                let mut storage = AccountStorageCache::default();
-                storage.slots.insert(*key, value);
-                entry.insert(storage);
-                Ok(value)
-            }
-        }
+        let mut v = Word::ZERO;
+        self.slot_slow(address, key, &MruSlot::new(), &mut v)?;
+        Ok(v)
     }
 
     #[inline]

@@ -212,7 +212,13 @@ impl PrewarmSet {
     /// Returns whether the storage slot is warm-loaded.
     #[inline]
     pub fn is_storage_warm(&self, address: &Address, key: &Word) -> bool {
-        self.has_storage && self.access_list.get(address).is_some_and(|slots| slots.contains(key))
+        self.has_storage && self.is_storage_warm_slow(address, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_storage_warm_slow(&self, address: &Address, key: &Word) -> bool {
+        self.access_list.get(address).is_some_and(|slots| slots.contains(key))
     }
 
     /// Returns whether the address is cold-loaded.
