@@ -509,21 +509,73 @@ impl GasParams {
 
 /// Counts the zero bytes in `data`.
 ///
-/// Each chunk's count fits in a `u8`, so the compiler can compare and sum whole vector
-/// registers of byte lanes and widen once per chunk; a `usize` count would widen every flag
-/// to a full lane. 192 is a multiple of every power-of-two vector width up to 64 bytes, so only
-/// the last chunk runs a scalar remainder.
+/// On AArch64 (NEON), processes 4×16 B (64 B) per iteration into 4 `uint8x16_t` accumulators for
+/// up to 255 iterations (16,320 B) before widening once to `u16`/`u64`, saturating memory
+/// bandwidth on multi-megabyte calldata without per-192 B horizontal reductions.
 ///
-/// With the aarch64 dot-product extension, LLVM turns a sum of 0/1 flags into a `udot` and
-/// `addp` per vector, which ran slower than byte adds on an Apple M4. Counting 2 per zero byte
-/// in 96-byte chunks keeps byte adds, at the cost of a mask per vector; a chunk still sums to at
-/// most 192.
+/// On other targets, accumulates into `u8` lane sums over 192 B chunks so LLVM vectorizes byte
+/// comparisons and widens once per chunk.
+#[inline]
 fn count_zero_bytes(data: &[u8]) -> u64 {
-    const STEP: u8 = if cfg!(target_feature = "dotprod") { 2 } else { 1 };
-    data.chunks(192 / STEP as usize)
-        .map(|c| c.iter().map(|&b| if b == 0 { STEP } else { 0 }).sum::<u8>() as u64)
-        .sum::<u64>()
-        / STEP as u64
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is guaranteed by `target_feature = "neon"` on AArch64, and every `vld1q_u8`
+        // pointer offset is explicitly bounds-checked against `data.len()`.
+        unsafe { count_zero_bytes_neon(data) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        const STEP: u8 = if cfg!(target_feature = "dotprod") { 2 } else { 1 };
+        data.chunks(192 / STEP as usize)
+            .map(|c| c.iter().map(|&b| if b == 0 { STEP } else { 0 }).sum::<u8>() as u64)
+            .sum::<u64>()
+            / STEP as u64
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn count_zero_bytes_neon(data: &[u8]) -> u64 {
+    use core::arch::aarch64::{
+        vaddlvq_u8, vaddlvq_u16, vceqzq_u8, vdupq_n_u8, vld1q_u8, vpadalq_u8, vpaddlq_u8, vsubq_u8,
+    };
+
+    let mut total: u64 = 0;
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let mut idx = 0usize;
+
+    // SAFETY: Caller guarantees AArch64 NEON; `idx + 64 <= len` holds on every inner iteration.
+    unsafe {
+        let zero = vdupq_n_u8(0);
+        while idx + 64 <= len {
+            let iters = ((len - idx) >> 6).min(255);
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+            for _ in 0..iters {
+                let p = ptr.add(idx);
+                // `vceqzq_u8` yields 0xFF (-1 mod 256) for zero bytes, so `acc - cmp` adds +1.
+                acc0 = vsubq_u8(acc0, vceqzq_u8(vld1q_u8(p)));
+                acc1 = vsubq_u8(acc1, vceqzq_u8(vld1q_u8(p.add(16))));
+                acc2 = vsubq_u8(acc2, vceqzq_u8(vld1q_u8(p.add(32))));
+                acc3 = vsubq_u8(acc3, vceqzq_u8(vld1q_u8(p.add(48))));
+                idx += 64;
+            }
+            let sum = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(acc0), acc1), acc2), acc3);
+            total += u64::from(vaddlvq_u16(sum));
+        }
+        while idx + 16 <= len {
+            let cmp = vceqzq_u8(vld1q_u8(ptr.add(idx)));
+            total += u64::from(vaddlvq_u8(vsubq_u8(zero, cmp)));
+            idx += 16;
+        }
+    }
+    for &b in &data[idx..] {
+        total += u64::from(b == 0);
+    }
+    total
 }
 
 #[cfg(test)]
@@ -669,5 +721,27 @@ mod tests {
             amsterdam.tx_floor_cost_with_tokens(12, 1, 1),
             12_000 + (12 + (20 + 32) * 4) * 16
         );
+    }
+
+    #[test]
+    fn count_zero_bytes_matches_scalar_across_chunk_boundaries() {
+        let scalar = |buf: &[u8]| buf.iter().filter(|&&b| b == 0).count() as u64;
+        for len in 0..=260 {
+            let zeros = alloc::vec![0u8; len];
+            assert_eq!(count_zero_bytes(&zeros), len as u64, "all-zero len={len}");
+            let ones = alloc::vec![1u8; len];
+            assert_eq!(count_zero_bytes(&ones), 0, "all-one len={len}");
+            let mixed: alloc::vec::Vec<u8> = (0..len)
+                .map(|i| if (i * 7 + 3) % 5 == 0 { 0 } else { (i % 251 + 1) as u8 })
+                .collect();
+            assert_eq!(count_zero_bytes(&mixed), scalar(&mixed), "mixed len={len}");
+        }
+        for &len in &[16_319usize, 16_320, 16_321, 16_384, 32_639, 32_640, 32_641, 65_537] {
+            let zeros = alloc::vec![0u8; len];
+            assert_eq!(count_zero_bytes(&zeros), len as u64, "large all-zero len={len}");
+            let mixed: alloc::vec::Vec<u8> =
+                (0..len).map(|i| if (i ^ (i >> 3)) % 3 == 0 { 0 } else { 0xa5 }).collect();
+            assert_eq!(count_zero_bytes(&mixed), scalar(&mixed), "large mixed len={len}");
+        }
     }
 }

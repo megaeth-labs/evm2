@@ -264,6 +264,14 @@ pub struct Evm<'a, T: EvmTypesHost> {
     enclosing_refund: i64,
     #[derive_where(skip)]
     running: bool,
+    /// Whether the active transaction opts into borrowing top-level call output directly from the
+    /// pooled interpreter frame memory ([`Self::transact_borrowed`]). Restored on exit or unwind.
+    #[derive_where(skip)]
+    borrow_top_level_output: bool,
+    /// Whether the most recent top-level call message left its non-empty output borrowed in
+    /// `self.interpreter_pool.last_output()`.
+    #[derive_where(skip)]
+    top_level_output_borrowed: bool,
     #[cfg(feature = "async")]
     #[derive_where(skip)]
     async_stack: r#async::FiberStack,
@@ -395,6 +403,8 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             frame_checkpoint: None,
             enclosing_refund: 0,
             running: false,
+            borrow_top_level_output: false,
+            top_level_output_borrowed: false,
             #[cfg(feature = "async")]
             async_stack: r#async::FiberStack::default(),
             #[cfg(feature = "async")]
@@ -465,10 +475,12 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     #[inline]
     const fn enter_execution(&mut self) -> ExecutionGuard<'_, 'a, T> {
         let was_running = self.running;
+        let was_borrow_top_level_output = self.borrow_top_level_output;
         self.running = true;
         ExecutionGuard {
             evm: self,
             was_running,
+            was_borrow_top_level_output,
             refund_on_exit: None,
             frame_on_exit: None,
             suspends_frame: false,
@@ -1040,12 +1052,13 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self,
         mut result: TxResult<T>,
     ) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
+        let output_borrowed = core::mem::take(&mut self.top_level_output_borrowed);
         if let Err(error) = self.state.finalize_transaction(self.execution_config.version()) {
             self.state.clear_transaction_state();
             return Err(error.into());
         }
         result.logs = self.state.take_logs();
-        Ok(ExecutedTx::from_result(self, result, true))
+        Ok(ExecutedTx::from_result_with_borrowed_output(self, result, true, output_borrowed))
     }
 
     #[inline(never)]
@@ -1322,6 +1335,8 @@ fn moved_borrowed_inspector() -> ! {
 struct ExecutionGuard<'guard, 'evm, T: EvmTypesHost> {
     evm: &'guard mut Evm<'evm, T>,
     was_running: bool,
+    /// Restored also when a transaction unwinds.
+    was_borrow_top_level_output: bool,
     /// The value of the enclosing refund counter to restore when the guard ends, also by
     /// unwinding.
     refund_on_exit: Option<i64>,
@@ -1335,6 +1350,7 @@ impl<'guard, 'evm, T: EvmTypesHost> Drop for ExecutionGuard<'guard, 'evm, T> {
     #[inline]
     fn drop(&mut self) {
         self.evm.running = self.was_running;
+        self.evm.borrow_top_level_output = self.was_borrow_top_level_output;
         if let Some(refund) = self.refund_on_exit {
             self.evm.enclosing_refund = refund;
         }
@@ -1395,6 +1411,29 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         self.finish_executed_tx(result)
     }
 
+    /// Dispatches the transaction like [`Self::transact`], borrowing top-level call output
+    /// directly from the EVM's pooled interpreter frame memory instead of copying it into owned
+    /// [`Bytes`].
+    ///
+    /// Read output bytes via [`ExecutedTx::output_slice`]. Calling [`ExecutedTx::discard_state`]
+    /// or [`ExecutedTx::commit_state`] (or dropping the handle) resolves state without allocating
+    /// or copying the output buffer; calling owned resolution methods such as
+    /// [`ExecutedTx::discard`], [`ExecutedTx::commit`], or [`ExecutedTx::detach`] materializes
+    /// `TxResult::output` into owned [`Bytes`] on demand. Nested calls, precompiles, contract
+    /// creations, message-hooked types, and inspected runs fall back transparently to owned
+    /// [`Bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the EVM is executing, like [`Self::transact`].
+    pub fn transact_borrowed(
+        &mut self,
+        tx: &Recovered<T::Tx>,
+    ) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
+        let result = self.execute_tx_inner(tx, true)?;
+        self.finish_executed_tx(result)
+    }
+
     /// Dispatches the transaction like [`Self::transact`], inspecting it with a borrowed
     /// inspector.
     ///
@@ -1419,6 +1458,15 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
 
     #[inline]
     fn execute_tx(&mut self, tx: &Recovered<T::Tx>) -> HandlerResult<TxResult<T>> {
+        self.execute_tx_inner(tx, false)
+    }
+
+    #[inline]
+    fn execute_tx_inner(
+        &mut self,
+        tx: &Recovered<T::Tx>,
+        borrow_output: bool,
+    ) -> HandlerResult<TxResult<T>> {
         let handler = self.registry.try_get_by_type(tx.ty())?;
         // A transaction dispatched from inside a running one, such as from an inspector hook,
         // starts with its own refund counter and no enclosing frame, and gives both back.
@@ -1428,13 +1476,16 @@ impl<'a, T: EvmTypes<Tx: Typed2718>> Evm<'a, T> {
         let suspends_frame = nested && outer_frame.is_some();
         self.suspended_frames += u32::from(suspends_frame);
         self.enclosing_refund = 0;
+        self.top_level_output_borrowed = false;
         let mut guard = self.enter_execution();
         guard.refund_on_exit = Some(if nested { outer_refund } else { 0 });
         guard.frame_on_exit = nested.then_some(outer_frame);
         guard.suspends_frame = suspends_frame;
+        guard.evm.borrow_top_level_output = borrow_output;
         let result = handler.execute(tx.as_recovered_ref(), guard.evm);
         drop(guard);
         if result.is_err() {
+            self.top_level_output_borrowed = false;
             self.state.clear_transaction_state();
         }
         result
@@ -1924,7 +1975,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
     ) -> MessageResult<T> {
         let interp = self.interpreter_pool.last_mut().unwrap();
         let child_gas = interp.gas();
-        let output = Bytes::copy_from_slice(interp.output());
+        let borrow_output = self.borrow_top_level_output
+            && self.current_frame.is_none()
+            && self.suspended_frames == 0
+            && self.inspector.is_none();
+        let output = if borrow_output {
+            self.top_level_output_borrowed = !interp.output().is_empty();
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(interp.output())
+        };
         if !stop.is_success() {
             self.state.rollback(checkpoint, self.features);
         }
@@ -2235,6 +2295,7 @@ impl<'a, T: EvmTypes> Host<T> for Evm<'a, T> {
         message: &mut Message<T>,
     ) -> Result<MessageResult<T>, ExecutionError> {
         if self.current_frame.is_none() {
+            self.top_level_output_borrowed = false;
             self.interpreter_pool.trim();
         }
         let checkpoint = self.state.checkpoint();
@@ -5977,5 +6038,324 @@ mod tests {
 
         assert_eq!(result.stop, InstrStop::Return);
         assert_eq!(result.output[..], [0xaa; 32]);
+    }
+
+    #[test]
+    fn transact_borrowed_matches_transact_across_return_revert_empty_create_precompile_and_nested()
+    {
+        const CALLER: Address = Address::with_last_byte(0xa1);
+        const ECHO_RETURN: Address = Address::with_last_byte(0xb1);
+        const ECHO_REVERT: Address = Address::with_last_byte(0xb2);
+        const STOP_CONTRACT: Address = Address::with_last_byte(0xb3);
+        const EMPTY_EOA: Address = Address::with_last_byte(0xb4);
+        const NESTED_CALLER: Address = Address::with_last_byte(0xb5);
+        const SSTORE_RETURN: Address = Address::with_last_byte(0xb6);
+        const IDENTITY_PRECOMPILE: Address = Address::with_last_byte(0x04);
+
+        // Echo calldata via RETURN: CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 RETURN
+        let echo_return = [
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATACOPY,
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        // Echo calldata via REVERT
+        let echo_revert = [
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATACOPY,
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::REVERT,
+        ];
+        // STOP (empty output)
+        let stop_code = [op::STOP];
+        // Nested STATICCALL to ECHO_RETURN forwarding calldata, copying returndata into mem[0..],
+        // XORing first byte with 0xff via MSTORE8, and returning all bytes.
+        let mut nested_code = alloc::vec![
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATACOPY,
+            // STATICCALL(gas, ECHO_RETURN, 0, calldatasize, 0, 0)
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH1,
+            0xb1,
+            op::GAS,
+            op::STATICCALL,
+            op::POP,
+            // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+            op::RETURNDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::RETURNDATACOPY,
+            // Flip byte 0 so parent output differs from child output.
+            op::PUSH0,
+            op::MLOAD,
+            op::PUSH1,
+            0x00,
+            op::BYTE,
+            op::PUSH1,
+            0xff,
+            op::XOR,
+            op::PUSH0,
+            op::MSTORE8,
+            op::RETURNDATASIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        nested_code.shrink_to_fit();
+
+        // Increment slot 0, store new value at mem[0..32], and RETURN(0, 32).
+        let sstore_return = [
+            op::PUSH0,
+            op::SLOAD,
+            op::PUSH1,
+            1,
+            op::ADD,
+            op::DUP1,
+            op::PUSH0,
+            op::SSTORE,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::RETURN,
+        ];
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &CALLER,
+            AccountInfo::default().with_balance(U256::from(10_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &ECHO_RETURN,
+            AccountInfo::default().with_code(legacy_bytecode(echo_return)),
+        );
+        db.insert_account_info(
+            &ECHO_REVERT,
+            AccountInfo::default().with_code(legacy_bytecode(echo_revert)),
+        );
+        db.insert_account_info(
+            &STOP_CONTRACT,
+            AccountInfo::default().with_code(legacy_bytecode(stop_code)),
+        );
+        db.insert_account_info(
+            &NESTED_CALLER,
+            AccountInfo::default().with_code(legacy_bytecode(nested_code)),
+        );
+        db.insert_account_info(
+            &SSTORE_RETURN,
+            AccountInfo::default().with_code(legacy_bytecode(sstore_return)),
+        );
+
+        let make_evm = |database: InMemoryDB| {
+            Evm::<BaseEvmTypes>::new(
+                SpecId::OSAKA,
+                BlockEnvExt::default(),
+                ethereum_tx_registry(SpecId::OSAKA),
+                database,
+                Precompiles::base(SpecId::OSAKA),
+            )
+        };
+        let mut evm_ref = make_evm(db.clone());
+        let mut evm_borrowed = make_evm(db);
+
+        let make_call_tx = |to: TxKind, input: alloc::vec::Vec<u8>, gas_limit: u64| {
+            Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    gas_limit,
+                    to,
+                    input: Bytes::from(input),
+                    ..TxLegacy::default()
+                }),
+                CALLER,
+            )
+        };
+
+        // Initcode deploying 4 bytes [0x60, 0x00, 0x60, 0x00]
+        let create_ok_init = alloc::vec![
+            op::PUSH4,
+            0x60,
+            0x00,
+            0x60,
+            0x00,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            4,
+            op::PUSH1,
+            28,
+            op::RETURN,
+        ];
+        // Initcode reverting with 3 bytes [0xde, 0xad, 0x42]
+        let create_rev_init = alloc::vec![
+            op::PUSH3,
+            0xde,
+            0xad,
+            0x42,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            3,
+            op::PUSH1,
+            29,
+            op::REVERT,
+        ];
+
+        // Growing & shrinking sequence across RETURN, REVERT, empty, precompile, CREATE, nested.
+        let cases: &[(TxKind, alloc::vec::Vec<u8>, bool)] = &[
+            (TxKind::Call(ECHO_RETURN), (0u8..64).collect(), true),
+            (TxKind::Call(ECHO_RETURN), (0..131_072usize).map(|i| (i * 31) as u8).collect(), true),
+            (TxKind::Call(ECHO_RETURN), alloc::vec![0xaa; 19], true),
+            (TxKind::Call(ECHO_RETURN), alloc::vec![], false),
+            (TxKind::Call(STOP_CONTRACT), alloc::vec![], false),
+            (TxKind::Call(EMPTY_EOA), alloc::vec![1, 2, 3], false),
+            (TxKind::Call(ECHO_REVERT), (0u8..77).collect(), true),
+            (TxKind::Call(IDENTITY_PRECOMPILE), (0u8..96).collect(), false),
+            (TxKind::Create, create_ok_init, false),
+            (TxKind::Create, create_rev_init, false),
+            (TxKind::Call(NESTED_CALLER), (1u8..=48).collect(), true),
+            (TxKind::Call(ECHO_RETURN), (0..65_536usize).map(|i| (i ^ 0x5a) as u8).collect(), true),
+        ];
+
+        for (idx, (to, input, expect_borrowed)) in cases.iter().enumerate() {
+            let tx = make_call_tx(*to, input.clone(), 15_000_000);
+            let ref_res = evm_ref.transact(&tx).unwrap().discard();
+            let mut exec = evm_borrowed.transact_borrowed(&tx).unwrap();
+            // Confirm borrowed path truly avoided copying into `TxResult::output`.
+            if *expect_borrowed {
+                assert!(
+                    exec.result().output.is_empty(),
+                    "case {idx}: expected zero-copy borrowed output"
+                );
+            }
+            // Discard state in place; `output_slice()` must remain valid and byte-exact.
+            exec.discard_state();
+            assert_eq!(exec.result().is_success(), ref_res.is_success(), "case {idx} status");
+            assert_eq!(exec.result().stop, ref_res.stop, "case {idx} stop");
+            assert_eq!(exec.result().total_gas_spent, ref_res.total_gas_spent, "case {idx} gas");
+            assert_eq!(exec.output_slice(), &ref_res.output[..], "case {idx} output_slice");
+            // Owned resolution (`discard()`) must lazily materialize the exact `Bytes`.
+            let materialized = exec.discard();
+            assert_eq!(materialized.output, ref_res.output, "case {idx} materialized output");
+        }
+
+        // Verify `discard_state()` discards writes while `commit_state()` persists writes,
+        // keeping `output_slice()` valid in both cases.
+        let sstore_tx = make_call_tx(TxKind::Call(SSTORE_RETURN), alloc::vec![], 500_000);
+        {
+            let mut exec = evm_borrowed.transact_borrowed(&sstore_tx).unwrap();
+            exec.discard_state();
+            assert_eq!(U256::from_be_slice(exec.output_slice()), U256::from(1));
+        }
+        {
+            // Previous write was discarded, so slot 0 still starts at 0 and increments to 1.
+            let mut exec = evm_borrowed.transact_borrowed(&sstore_tx).unwrap();
+            exec.commit_state();
+            assert_eq!(U256::from_be_slice(exec.output_slice()), U256::from(1));
+        }
+        {
+            // Committed write persisted, so slot 0 increments from 1 -> 2 (nonce also incremented).
+            let sstore_tx2 = Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    nonce: 1,
+                    gas_limit: 500_000,
+                    to: TxKind::Call(SSTORE_RETURN),
+                    ..TxLegacy::default()
+                }),
+                CALLER,
+            );
+            let mut exec = evm_borrowed.transact_borrowed(&sstore_tx2).unwrap();
+            assert!(exec.result().output.is_empty());
+            exec.discard_state();
+            assert_eq!(U256::from_be_slice(exec.output_slice()), U256::from(2));
+        }
+
+        // Regular `transact()` after `transact_borrowed()` must keep populating owned `Bytes`.
+        let normal_tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                nonce: 1,
+                gas_limit: 500_000,
+                to: TxKind::Call(ECHO_RETURN),
+                input: Bytes::from_static(b"hello borrowed"),
+                ..TxLegacy::default()
+            }),
+            CALLER,
+        );
+        let normal_exec = evm_borrowed.transact(&normal_tx).unwrap();
+        assert_eq!(normal_exec.output_slice(), b"hello borrowed");
+        let normal_res = normal_exec.discard();
+        assert_eq!(&normal_res.output[..], b"hello borrowed");
+    }
+
+    #[test]
+    fn transact_borrowed_with_inspector_materializes_output_for_hooks() {
+        const CALLER: Address = Address::with_last_byte(0xa2);
+        const ECHO: Address = Address::with_last_byte(0xb8);
+
+        struct CaptureCallEnd {
+            seen_output: alloc::vec::Vec<u8>,
+        }
+        impl Inspector<BaseEvmTypes> for CaptureCallEnd {
+            fn call_end(
+                &mut self,
+                _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+                _message: &Message<BaseEvmTypes>,
+                result: &mut MessageResult<BaseEvmTypes>,
+            ) {
+                self.seen_output = result.output.to_vec();
+            }
+        }
+
+        let echo = [
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::PUSH0,
+            op::CALLDATACOPY,
+            op::CALLDATASIZE,
+            op::PUSH0,
+            op::RETURN,
+        ];
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &CALLER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(&ECHO, AccountInfo::default().with_code(legacy_bytecode(echo)));
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            db,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        evm.set_inspector(CaptureCallEnd { seen_output: alloc::vec::Vec::new() });
+
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 500_000,
+                to: TxKind::Call(ECHO),
+                input: Bytes::from_static(b"inspected payload"),
+                ..TxLegacy::default()
+            }),
+            CALLER,
+        );
+        let mut exec = evm.transact_borrowed(&tx).unwrap();
+        exec.discard_state();
+        assert_eq!(exec.output_slice(), b"inspected payload");
+        drop(exec);
+
+        let inspector = evm.clear_inspector_as::<CaptureCallEnd>().unwrap();
+        assert_eq!(&inspector.seen_output[..], b"inspected payload");
     }
 }

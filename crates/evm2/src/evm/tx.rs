@@ -185,6 +185,7 @@ pub struct ExecutedTx<'evm, 'host, T: EvmTypesHost = crate::BaseEvmTypes> {
     evm: &'evm mut Evm<'host, T>,
     result: Option<TxResult<T>>,
     state: StateStatus,
+    output_borrowed: bool,
 }
 
 impl<T: EvmTypesHost> fmt::Debug for ExecutedTx<'_, '_, T> {
@@ -197,15 +198,17 @@ impl<T: EvmTypesHost> fmt::Debug for ExecutedTx<'_, '_, T> {
 
 impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     #[inline]
-    pub(crate) const fn from_result(
+    pub(crate) const fn from_result_with_borrowed_output(
         evm: &'evm mut Evm<'host, T>,
         result: TxResult<T>,
         has_pending_state: bool,
+        output_borrowed: bool,
     ) -> Self {
         Self {
             evm,
             result: Some(result),
             state: if has_pending_state { StateStatus::Present } else { StateStatus::Cleared },
+            output_borrowed,
         }
     }
 
@@ -215,8 +218,15 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     }
 
     #[inline]
-    const fn take_result(&mut self) -> TxResult<T> {
-        self.result.take().expect("executed transaction result was already taken")
+    fn take_result(&mut self) -> TxResult<T> {
+        let mut result = self.result.take().expect("executed transaction result was already taken");
+        if self.output_borrowed {
+            if result.output.is_empty() {
+                result.output = Bytes::copy_from_slice(self.evm.interpreter_pool.last_output());
+            }
+            self.output_borrowed = false;
+        }
+        result
     }
 
     #[inline]
@@ -249,12 +259,56 @@ impl<'evm, 'host, T: EvmTypesHost> ExecutedTx<'evm, 'host, T> {
     }
 
     /// Returns the transaction result without resolving state changes.
+    ///
+    /// For transactions executed with [`Evm::transact_borrowed`], top-level call output may stay
+    /// borrowed in the EVM's interpreter frame memory (leaving `result.output` empty until an
+    /// owned resolution method such as [`Self::commit`], [`Self::discard`], or [`Self::detach`]
+    /// materializes it). Use [`Self::output_slice`] to read the output bytes without copying.
     #[inline]
     pub fn result(&self) -> &TxResult<T> {
         match &self.result {
             Some(result) => result,
             None => unreachable!("executed transaction result was already taken"),
         }
+    }
+
+    /// Returns the transaction output bytes without copying.
+    ///
+    /// For transactions executed via [`Evm::transact_borrowed`], top-level call output may be
+    /// borrowed directly from the EVM's pooled interpreter frame memory for the lifetime of this
+    /// [`ExecutedTx`], avoiding allocation and `memcpy`. For all other transactions (including
+    /// [`Evm::transact`], precompiles, contract creations, and inspected runs), this returns
+    /// `&self.result().output`.
+    #[inline]
+    pub fn output_slice(&self) -> &[u8] {
+        let result = self.result();
+        if self.output_borrowed && result.output.is_empty() {
+            self.evm.interpreter_pool.last_output()
+        } else {
+            &result.output
+        }
+    }
+
+    /// Accepts the transaction state into the internal accepted overlay in place without
+    /// materializing borrowed output.
+    ///
+    /// Like [`Self::commit`], this commits pending transaction writes and clears transaction
+    /// scratch, while keeping this [`ExecutedTx`] alive so callers of [`Evm::transact_borrowed`]
+    /// can continue reading [`Self::output_slice`] and [`Self::result`] without copying.
+    #[inline]
+    pub fn commit_state(&mut self) {
+        self.commit_pending_state();
+    }
+
+    /// Discards the transaction state in place without materializing borrowed output.
+    ///
+    /// Like [`Self::discard`], this clears pending transaction scratch without applying writes to
+    /// the accepted overlay, while keeping this [`ExecutedTx`] alive so callers of
+    /// [`Evm::transact_borrowed`] can continue reading [`Self::output_slice`] and [`Self::result`]
+    /// without copying.
+    #[inline]
+    pub fn discard_state(&mut self) {
+        self.clear_pending_state();
     }
 
     /// Returns each account loaded by the transaction with its changes, in an unspecified order.

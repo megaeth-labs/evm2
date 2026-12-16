@@ -1023,6 +1023,12 @@ impl<T: EvmTypesHost> InterpreterPool<T> {
         }
     }
 
+    /// Returns the output slice of the most recently returned frame without copying.
+    #[inline]
+    pub(crate) fn last_output(&self) -> &[u8] {
+        self.frames.last().map_or(&[], |frame| frame.output())
+    }
+
     pub(crate) fn last_mut<'frame, 'host>(&mut self) -> Option<&mut Interpreter<'frame, 'host, T>> {
         let frame = self.frames.last_mut()?.as_mut();
         // SAFETY: Frames stored in the pool have had their frame-local references cleared by
