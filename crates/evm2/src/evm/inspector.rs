@@ -224,6 +224,27 @@ pub trait Inspector<T: EvmTypesHost>: NonStaticAny {
         let _ = value;
         let _ = host;
     }
+
+    /// Returns whether this inspector observes a succeeding read-only leaf `STATICCALL` to
+    /// `target` (one that performs no state writes, logs, nested calls, or exceptional exits).
+    ///
+    /// Returning `false` permits an [`crate::InterpreterRunner`] to inline the call directly
+    /// without invoking [`Self::call`], [`Self::initialize_interp`], or [`Self::call_end`],
+    /// notifying any final bypassed call gas via [`Self::on_bypassed_static_call`].
+    /// The conservative default returns `true`.
+    #[inline]
+    fn observes_pure_static_call(&self, target: &Address) -> bool {
+        let _ = target;
+        true
+    }
+
+    /// Notifies the inspector of the gas accounting of the most recently bypassed pure-leaf
+    /// `STATICCALL` (see [`Self::observes_pure_static_call`]).
+    #[inline]
+    fn on_bypassed_static_call(&mut self, gas_limit: u64, gas_remaining: u64) {
+        let _ = gas_limit;
+        let _ = gas_remaining;
+    }
 }
 
 /// Erases `inspector` into a box, reusing the box when it already is a `Box<dyn Inspector<T>>`, so
@@ -251,6 +272,11 @@ impl<T: EvmTypesHost> Inspector<T> for NoopInspector {
     #[inline]
     fn inspector_config(&self) -> InspectorConfig {
         InspectorConfig::without_steps()
+    }
+
+    #[inline]
+    fn observes_pure_static_call(&self, _target: &Address) -> bool {
+        false
     }
 }
 
@@ -343,6 +369,17 @@ impl<T: EvmTypesHost, L: Inspector<T>, R: Inspector<T>> Inspector<T> for (L, R) 
         self.0.selfdestruct(contract, target, value, host);
         self.1.selfdestruct(contract, target, value, host);
     }
+
+    #[inline]
+    fn observes_pure_static_call(&self, target: &Address) -> bool {
+        self.0.observes_pure_static_call(target) || self.1.observes_pure_static_call(target)
+    }
+
+    #[inline]
+    fn on_bypassed_static_call(&mut self, gas_limit: u64, gas_remaining: u64) {
+        self.0.on_bypassed_static_call(gas_limit, gas_remaining);
+        self.1.on_bypassed_static_call(gas_limit, gas_remaining);
+    }
 }
 
 /// Forwards every hook to the inner inspector when present; `None` behaves like
@@ -433,6 +470,18 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Option<I> {
     ) {
         if let Some(inspector) = self {
             inspector.selfdestruct(contract, target, value, host);
+        }
+    }
+
+    #[inline]
+    fn observes_pure_static_call(&self, target: &Address) -> bool {
+        self.as_ref().is_some_and(|i| i.observes_pure_static_call(target))
+    }
+
+    #[inline]
+    fn on_bypassed_static_call(&mut self, gas_limit: u64, gas_remaining: u64) {
+        if let Some(inspector) = self {
+            inspector.on_bypassed_static_call(gas_limit, gas_remaining);
         }
     }
 }
@@ -3170,5 +3219,90 @@ mod tests {
         );
         assert_eq!(result, expected);
         assert!(inspector.is_none());
+    }
+
+    #[test]
+    fn pure_static_call_hooks_and_combinators() {
+        #[derive(Default)]
+        struct BypassInspector {
+            blocked: Address,
+            bypassed: Vec<(u64, u64)>,
+        }
+
+        impl Inspector<BaseEvmTypes> for BypassInspector {
+            fn inspector_config(&self) -> InspectorConfig {
+                InspectorConfig::without_steps()
+            }
+
+            fn observes_pure_static_call(&self, target: &Address) -> bool {
+                *target == self.blocked
+            }
+
+            fn on_bypassed_static_call(&mut self, gas_limit: u64, gas_remaining: u64) {
+                self.bypassed.push((gas_limit, gas_remaining));
+            }
+        }
+
+        let blocked = Address::repeat_byte(0xAA);
+        let allowed = Address::repeat_byte(0xBB);
+
+        // Conservative default on Inspector trait (`HookInspector` does not override).
+        let default_insp = HookInspector::default();
+        assert!(<HookInspector as Inspector<BaseEvmTypes>>::observes_pure_static_call(
+            &default_insp,
+            &allowed
+        ));
+
+        // `NoopInspector` never observes pure static calls.
+        let noop = NoopInspector::default();
+        assert!(!<NoopInspector as Inspector<BaseEvmTypes>>::observes_pure_static_call(
+            &noop, &blocked
+        ));
+
+        // `Option<I>` forwards `Some`, returns `false` on `None`.
+        let mut opt_some = Some(BypassInspector { blocked, bypassed: Vec::new() });
+        assert!(opt_some.observes_pure_static_call(&blocked));
+        assert!(!opt_some.observes_pure_static_call(&allowed));
+        opt_some.on_bypassed_static_call(10_000, 9_500);
+        assert_eq!(opt_some.as_ref().unwrap().bypassed, [(10_000, 9_500)]);
+        let mut opt_none: Option<BypassInspector> = None;
+        assert!(!opt_none.observes_pure_static_call(&blocked));
+        opt_none.on_bypassed_static_call(10_000, 9_500);
+
+        // `(L, R)` ORs `observes_pure_static_call` and forwards `on_bypassed_static_call` to both.
+        let mut pair = (
+            BypassInspector { blocked, bypassed: Vec::new() },
+            BypassInspector { blocked: allowed, bypassed: Vec::new() },
+        );
+        assert!(pair.observes_pure_static_call(&blocked));
+        assert!(pair.observes_pure_static_call(&allowed));
+        assert!(!pair.observes_pure_static_call(&Address::ZERO));
+        pair.on_bypassed_static_call(20_000, 19_000);
+        assert_eq!(pair.0.bypassed, [(20_000, 19_000)]);
+        assert_eq!(pair.1.bypassed, [(20_000, 19_000)]);
+
+        // `&mut I` and `Box<I>` auto-impl forwarding + `Evm` accessors (owned & none).
+        let mut boxed: Box<dyn Inspector<BaseEvmTypes>> =
+            Box::new(BypassInspector { blocked, bypassed: Vec::new() });
+        assert!(boxed.observes_pure_static_call(&blocked));
+        assert!(!boxed.observes_pure_static_call(&allowed));
+        boxed.on_bypassed_static_call(30_000, 29_100);
+
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::OSAKA),
+            InMemoryDB::default(),
+            Precompiles::base(SpecId::OSAKA),
+        );
+        assert!(!evm.inspector_observes_pure_static_call(&blocked));
+        evm.notify_bypassed_static_call(100, 50);
+
+        evm.set_inspector(BypassInspector { blocked, bypassed: Vec::new() });
+        assert!(evm.inspector_observes_pure_static_call(&blocked));
+        assert!(!evm.inspector_observes_pure_static_call(&allowed));
+        evm.notify_bypassed_static_call(50_000, 48_000);
+        let insp = evm.inspector_mut().unwrap().downcast_mut::<BypassInspector>().unwrap();
+        assert_eq!(insp.bypassed, [(50_000, 48_000)]);
     }
 }

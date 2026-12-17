@@ -1058,6 +1058,28 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         self.inspector_wants_steps
     }
 
+    /// Returns whether an active inspector (owned or borrowed) observes a succeeding read-only
+    /// leaf `STATICCALL` to `target`.
+    ///
+    /// Intended for [`crate::InterpreterRunner`] implementations outside of an active
+    /// [`Inspector`] hook; do not invoke re-entrantly from inside an inspector callback.
+    #[inline]
+    pub fn inspector_observes_pure_static_call(&mut self, target: &Address) -> bool {
+        self.active_inspector().is_some_and(|i| i.observes_pure_static_call(target))
+    }
+
+    /// Notifies an active inspector (owned or borrowed) of the gas accounting of the most
+    /// recently bypassed pure-leaf `STATICCALL`.
+    ///
+    /// Intended for [`crate::InterpreterRunner`] implementations outside of an active
+    /// [`Inspector`] hook; do not invoke re-entrantly from inside an inspector callback.
+    #[inline]
+    pub fn notify_bypassed_static_call(&mut self, gas_limit: u64, gas_remaining: u64) {
+        if let Some(inspector) = self.active_inspector() {
+            inspector.on_bypassed_static_call(gas_limit, gas_remaining);
+        }
+    }
+
     #[inline]
     fn active_inspector(&mut self) -> Option<&mut (dyn Inspector<T> + 'a)> {
         self.inspector.as_mut().map(InspectorSlot::as_dyn_mut)
